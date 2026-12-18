@@ -1,0 +1,663 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.testing
+
+fun MakeReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+fun IsErrUnit(res: Unit ! String) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+}
+
+@Test
+fun TestMetricAndLabelValidation(t: ^testing.Test) {
+	// Valid metric names: [a-zA-Z_:][a-zA-Z0-9_:]*
+	t.Assert(!IsErrUnit(ValidateMetricName("up")))
+	t.Assert(!IsErrUnit(ValidateMetricName("http_requests_total")))
+	t.Assert(!IsErrUnit(ValidateMetricName("job:http_inprogress_requests:sum")))
+	t.Assert(!IsErrUnit(ValidateMetricName("_build_info_1")))
+	t.Assert(!IsErrUnit(ValidateMetricName(":leading_colon_rule")))
+
+	// Invalid metric names
+	t.Assert(IsErrUnit(ValidateMetricName("")))
+	t.Assert(IsErrUnit(ValidateMetricName("0leading_digit")))
+	t.Assert(IsErrUnit(ValidateMetricName("http-requests-total")))
+	t.Assert(IsErrUnit(ValidateMetricName("http.requests.total")))
+	t.Assert(IsErrUnit(ValidateMetricName("metric name")))
+	t.Assert(IsErrUnit(ValidateMetricName("指标")))
+
+	// Valid label names: [a-zA-Z_][a-zA-Z0-9_]* without __ prefix
+	t.Assert(!IsErrUnit(ValidateLabelName("method")))
+	t.Assert(!IsErrUnit(ValidateLabelName("status_code_2")))
+	t.Assert(!IsErrUnit(ValidateLabelName("_private_tag")))
+	t.Assert(!IsErrUnit(ValidateLabelName("A1_B2")))
+
+	// Invalid label names (including reserved __ prefix and colons)
+	t.Assert(IsErrUnit(ValidateLabelName("")))
+	t.Assert(IsErrUnit(ValidateLabelName("__name__")))
+	t.Assert(IsErrUnit(ValidateLabelName("__ internal")))
+	t.Assert(IsErrUnit(ValidateLabelName("__meta_kubernetes_pod")))
+	t.Assert(IsErrUnit(ValidateLabelName("9lives")))
+	t.Assert(IsErrUnit(ValidateLabelName("ns:label")))
+	t.Assert(IsErrUnit(ValidateLabelName("http-method")))
+	t.Assert(IsErrUnit(ValidateLabelName("http.method")))
+}
+
+@Test
+fun TestEscapingAndFloatFormatting(t: ^testing.Test) {
+	t.Equal(EscapeLabelValue("GET"), "GET")
+	t.Equal(EscapeLabelValue("a\\b\"c\nd"), "a\\\\b\\\"c\\nd")
+	t.Equal(EscapeLabelValue("中文/路径=\"ok\""), "中文/路径=\\\"ok\\\"")
+
+	// HELP only escapes \ and \n; double quotes stay intact per Prometheus 0.0.4 spec
+	t.Equal(EscapeHelp("Simple help."), "Simple help.")
+	t.Equal(EscapeHelp("Line 1\nLine \"2\" \\ end"), "Line 1\\nLine \"2\" \\\\ end")
+
+	t.Equal(FormatFloat(0.0), "0")
+	t.Equal(FormatFloat(-0.0), "0")
+	t.Equal(FormatFloat(42.0), "42")
+	t.Equal(FormatFloat(0.005), "0.005")
+	t.Equal(FormatFloat(-12.5), "-12.5")
+	t.Equal(FormatFloat(PosInf()), "+Inf")
+	t.Equal(FormatFloat(NegInf()), "-Inf")
+	t.Equal(FormatFloat(NaN()), "NaN")
+	t.Assert(IsNaN(NaN()))
+	t.Assert(IsPosInf(PosInf()))
+	t.Assert(IsNegInf(NegInf()))
+	t.Assert(IsInf(PosInf()))
+	t.Assert(IsInf(NegInf()))
+	t.Assert(!IsInf(1.0))
+}
+
+@Test
+fun TestCounterUnlabeledLabeledAndValidation(t: ^testing.Test) {
+	let c = match Counter.New("http_requests_total", "Total HTTP requests.\nEscaped \\ line.") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(c.Name(), "http_requests_total")
+	t.Equal(c.Get(), 0.0)
+
+	// Untouched counter renders a default 0 sample
+	let initialExpected = "# HELP http_requests_total Total HTTP requests.\\nEscaped \\\\ line.\n" + "# TYPE http_requests_total counter\n" + "http_requests_total 0\n"
+	t.Equal(c.Render(), initialExpected)
+
+	c.Inc()
+	t.Assert(!IsErrUnit(c.Add(2.5)))
+	t.Assert(!IsErrUnit(c.Add(0.0)))
+	t.Equal(c.Get(), 3.5)
+
+	// Negative delta and NaN MUST be rejected
+	t.Assert(IsErrUnit(c.Add(-0.1)))
+	t.Assert(IsErrUnit(c.Add(NegInf())))
+	t.Assert(IsErrUnit(c.Add(NaN())))
+	t.Equal(c.Get(), 3.5)
+
+	// Multi-label counter (ensure no phantom unlabeled 0 series and deterministic sorted keys & series)
+	let vec = match Counter.New("api_calls_total", "API calls by method and route") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(vec.AddWith(["status": "201", "method": "POST", "route": "/items"], 2.0)))
+	t.Assert(!IsErrUnit(vec.IncWith(["route": "/Quotes\"Here\"\n", "method": "GET", "status": "200"])))
+	let bound = match vec.WithLabels(["status": "200", "method": "GET", "route": "/Quotes\"Here\"\n"]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	bound.Inc()
+	t.Assert(IsErrUnit(bound.Add(-1.0)))
+	t.Assert(IsErrUnit(bound.Add(NaN())))
+	t.Equal(bound.Get(), 2.0)
+	t.Equal(vec.GetWith(["method": "GET", "route": "/Quotes\"Here\"\n", "status": "200"]), 2.0)
+
+	// Invalid label names rejected
+	t.Assert(IsErrUnit(vec.IncWith(["__bad": "1"])))
+	t.Assert(IsErrUnit(vec.IncWith(["bad-key": "1"])))
+
+	let expectedVec = "# HELP api_calls_total API calls by method and route\n" + "# TYPE api_calls_total counter\n" + "api_calls_total{method=\"GET\",route=\"/Quotes\\\"Here\\\"\\n\",status=\"200\"} 2\n" + "api_calls_total{method=\"POST\",route=\"/items\",status=\"201\"} 2\n"
+	t.Equal(vec.Render(), expectedVec)
+}
+
+@Test
+fun TestGaugeOperationsAndSpecialFloats(t: ^testing.Test) {
+	let g = match Gauge.New("queue_depth", "Current queue depth") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	g.Set(10.0)
+	g.Inc()
+	g.Add(4.5)
+	g.Dec()
+	g.Sub(2.0)
+	t.Equal(g.Get(), 12.5)
+	t.Equal(g.Render(), "# HELP queue_depth Current queue depth\n# TYPE queue_depth gauge\nqueue_depth 12.5\n")
+
+	// Multi-label gauge with +Inf, -Inf, NaN, and negative values
+	let special = match Gauge.New("edge_values", "") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(special.SetWith(["kind": "pos_inf"], PosInf())))
+	t.Assert(!IsErrUnit(special.SetWith(["kind": "neg_inf"], NegInf())))
+	t.Assert(!IsErrUnit(special.SetWith(["kind": "nan"], NaN())))
+	let lg = match special.WithLabels(["kind": "finite"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	lg.Set(5.0)
+	lg.Sub(8.0)
+	lg.Inc()
+	lg.Dec()
+	t.Equal(lg.Get(), -3.0)
+
+	// Empty help omits `# HELP` line cleanly per Prometheus 0.0.4 spec
+	let expectedSpecial = "# TYPE edge_values gauge\n" + "edge_values{kind=\"finite\"} -3\n" + "edge_values{kind=\"nan\"} NaN\n" + "edge_values{kind=\"neg_inf\"} -Inf\n" + "edge_values{kind=\"pos_inf\"} +Inf\n"
+	t.Equal(special.Render(), expectedSpecial)
+}
+
+@Test
+fun TestHistogramCumulativeBucketsSortingAndLeCollision(t: ^testing.Test) {
+	let defB = DefaultBuckets()
+	t.Equal(defB.Len(), 11)
+	t.Equal(defB[0], 0.005)
+	t.Equal(defB[10], 10.0)
+
+	match LinearBuckets(0.1, 0.2, 3) {
+		.Ok(lb) => {
+			t.Equal(lb.Len(), 3)
+			t.Equal(FormatFloat(lb[0]), "0.1")
+			t.Equal(FormatFloat(lb[1]), "0.3")
+			t.Equal(FormatFloat(lb[2]), "0.5")
+		}
+		.Err(e) => {
+			t.Fail(e)
+		}
+	}
+	match ExponentialBuckets(0.1, 2.0, 4) {
+		.Ok(eb) => {
+			t.Equal(eb.Len(), 4)
+			t.Equal(eb[0], 0.1)
+			t.Equal(eb[1], 0.2)
+			t.Equal(eb[2], 0.4)
+			t.Equal(eb[3], 0.8)
+		}
+		.Err(e) => {
+			t.Fail(e)
+		}
+	}
+
+	// Reject NaN and -Inf bounds
+	let badNan = match Histogram.New("bad_h", "help", [0.1, NaN()]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badNan)
+	let badNegInf = match Histogram.New("bad_h", "help", [NegInf(), 1.0]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badNegInf)
+
+	// Unsorted + duplicate + explicit +Inf bounds get sorted, deduplicated, and +Inf stripped from finite list
+	let h = match Histogram.New("request_duration_seconds", "Request latency.", [1.0, 0.1, 0.5, 0.1, PosInf()]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let bounds = h.Buckets()
+	t.Equal(bounds.Len(), 3)
+	t.Equal(bounds[0], 0.1)
+	t.Equal(bounds[1], 0.5)
+	t.Equal(bounds[2], 1.0)
+
+	h.Observe(0.05) // <= 0.1, 0.5, 1, +Inf
+	h.Observe(0.5) // <= 0.5 (exact boundary!), 1, +Inf
+	h.Observe(0.8) // <= 1, +Inf
+	h.Observe(2.5) // <= +Inf only
+	t.Equal(h.Count(), 4)
+	t.Equal(FormatFloat(h.Sum()), "3.85")
+
+	let expectedHist = "# HELP request_duration_seconds Request latency.\n" + "# TYPE request_duration_seconds histogram\n" + "request_duration_seconds_bucket{le=\"0.1\"} 1\n" + "request_duration_seconds_bucket{le=\"0.5\"} 2\n" + "request_duration_seconds_bucket{le=\"1\"} 3\n" + "request_duration_seconds_bucket{le=\"+Inf\"} 4\n" + "request_duration_seconds_sum 3.85\n" + "request_duration_seconds_count 4\n"
+	t.Equal(h.Render(), expectedHist)
+
+	// Labeled histogram & "le" label collision rejection
+	let lh = match Histogram.New("db_query_seconds", "DB query duration", [0.01, 0.1]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(IsErrUnit(lh.ObserveWith(["le": "0.5"], 0.02)))
+	let leHandleErr = match lh.WithLabels(["op": "select", "le": "1"]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(leHandleErr)
+
+	t.Assert(!IsErrUnit(lh.ObserveWith(["table": "users", "op": "select"], 0.005)))
+	t.Assert(!IsErrUnit(lh.ObserveWith(["op": "select", "table": "users"], 0.05)))
+	let expectedLabeledHist = "# HELP db_query_seconds DB query duration\n" + "# TYPE db_query_seconds histogram\n" + "db_query_seconds_bucket{op=\"select\",table=\"users\",le=\"0.01\"} 1\n" + "db_query_seconds_bucket{op=\"select\",table=\"users\",le=\"0.1\"} 2\n" + "db_query_seconds_bucket{op=\"select\",table=\"users\",le=\"+Inf\"} 2\n" + "db_query_seconds_sum{op=\"select\",table=\"users\"} 0.055\n" + "db_query_seconds_count{op=\"select\",table=\"users\"} 2\n"
+	t.Equal(lh.Render(), expectedLabeledHist)
+}
+
+@Test
+fun TestSummaryQuantilesAndQuantileCollision(t: ^testing.Test) {
+	// Invalid quantiles (< 0, > 1, NaN) rejected
+	let badQ1 = match Summary.New("bad_s", "h", [-0.1, 0.5]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badQ1)
+	let badQ2 = match Summary.New("bad_s", "h", [0.5, 1.01]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badQ2)
+	let badQ3 = match Summary.New("bad_s", "h", [NaN()]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badQ3)
+
+	let s = match Summary.New("rpc_duration_ms", "RPC latency in ms", [0.99, 0.5, 0.9, 0.5]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// Empty summary emits NaN quantiles, 0 sum, 0 count
+	let emptyExpected = "# HELP rpc_duration_ms RPC latency in ms\n" + "# TYPE rpc_duration_ms summary\n" + "rpc_duration_ms{quantile=\"0.5\"} NaN\n" + "rpc_duration_ms{quantile=\"0.9\"} NaN\n" + "rpc_duration_ms{quantile=\"0.99\"} NaN\n" + "rpc_duration_ms_sum 0\n" + "rpc_duration_ms_count 0\n"
+	t.Equal(s.Render(), emptyExpected)
+
+	// Observe 1..=10 out of order
+	for v in [7.0, 2.0, 10.0, 4.0, 1.0, 9.0, 5.0, 8.0, 3.0, 6.0] {
+		s.Observe(v)
+	}
+	t.Equal(s.Count(), 10)
+	t.Equal(s.Sum(), 55.0)
+	t.Equal(s.Quantile(0.5), 5.0)
+	t.Equal(s.Quantile(0.9), 9.0)
+	t.Equal(s.Quantile(0.99), 10.0)
+
+	let observedExpected = "# HELP rpc_duration_ms RPC latency in ms\n" + "# TYPE rpc_duration_ms summary\n" + "rpc_duration_ms{quantile=\"0.5\"} 5\n" + "rpc_duration_ms{quantile=\"0.9\"} 9\n" + "rpc_duration_ms{quantile=\"0.99\"} 10\n" + "rpc_duration_ms_sum 55\n" + "rpc_duration_ms_count 10\n"
+	t.Equal(s.Render(), observedExpected)
+
+	// Reject "quantile" label collision
+	let ls = match Summary.WithDefaultQuantiles("payload_bytes", "Payload size") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(IsErrUnit(ls.ObserveWith(["quantile": "0.5"], 128.0)))
+	t.Assert(!IsErrUnit(ls.ObserveWith(["endpoint": "/upload"], 100.0)))
+	t.Assert(!IsErrUnit(ls.ObserveWith(["endpoint": "/upload"], 200.0)))
+	t.Assert(!IsErrUnit(ls.ObserveWith(["endpoint": "/upload"], 300.0)))
+	let expectedLabeledSummary = "# HELP payload_bytes Payload size\n" + "# TYPE payload_bytes summary\n" + "payload_bytes{endpoint=\"/upload\",quantile=\"0.5\"} 200\n" + "payload_bytes{endpoint=\"/upload\",quantile=\"0.9\"} 300\n" + "payload_bytes{endpoint=\"/upload\",quantile=\"0.99\"} 300\n" + "payload_bytes_sum{endpoint=\"/upload\"} 600\n" + "payload_bytes_count{endpoint=\"/upload\"} 3\n"
+	t.Equal(ls.Render(), expectedLabeledSummary)
+}
+
+@Test
+fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
+	let emptyReg = Registry.New()
+	t.Equal(emptyReg.Render(), "")
+	t.Equal(emptyReg.MetricCount(), 0)
+
+	let reg = match Registry.WithOptions("lin_app", ["service": "gateway", "env": "prod"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(reg.Namespace(), "lin_app")
+
+	let reqs = match reg.Counter("requests_total", "Total requests") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// Re-fetching same Counter returns shared live handle
+	let reqsAgain = match reg.Counter("requests_total", "Total requests") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	_ = reqs.IncWith(["method": "GET"])
+	t.Equal(reqsAgain.GetWith(["method": "GET"]), 1.0)
+
+	// Conflicting metric types under same name MUST fail
+	let conflictGauge = match reg.Gauge("requests_total", "Conflict") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(conflictGauge)
+	let conflictHist = match reg.DefaultHistogram("requests_total", "Conflict") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(conflictHist)
+	let conflictSum = match reg.DefaultSummary("requests_total", "Conflict") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(conflictSum)
+
+	// Series label colliding with constLabels ("env") MUST fail
+	t.Assert(IsErrUnit(reqs.IncWith(["env": "staging"])))
+
+	let active = match reg.Gauge("active_conns", "Active connections") {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	active.Set(7.0)
+
+	// Alphabetical family order: lin_app_active_conns then lin_app_requests_total
+	let expected = "# HELP lin_app_active_conns Active connections\n" + "# TYPE lin_app_active_conns gauge\n" + "lin_app_active_conns{env=\"prod\",service=\"gateway\"} 7\n" + "# HELP lin_app_requests_total Total requests\n" + "# TYPE lin_app_requests_total counter\n" + "lin_app_requests_total{env=\"prod\",method=\"GET\",service=\"gateway\"} 1\n"
+	t.Equal(reg.Render(), expected)
+}
+
+@Test
+fun TestHttpExporterAndConcurrentUpdates(t: ^testing.Test) {
+	let reg = Registry.New()
+	let hits = match reg.Counter("worker_hits_total", "Concurrent worker hits") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let lat = match reg.Histogram("worker_latency_seconds", "Worker latency", [0.01, 0.1]) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Spawn 4 concurrent tasks each recording 100 labeled + unlabeled updates
+	let tasks: List[Task[I64]] = []
+	for _ in 0..4 {
+		let hCounter = hits
+		let hHist = lat
+		tasks.Push(spawn {
+			var i = 0
+			for i < 100 {
+				hCounter.Inc()
+				hHist.Observe(0.0625)
+				i += 1
+			}
+			0
+		})
+	}
+	for tk in tasks {
+		_ = tk.Join()
+	}
+	t.Equal(hits.Get(), 400.0)
+	t.Equal(lat.Count(), 400)
+
+	let handler = reg.Handler()
+	let getResp = handler(MakeReq("GET", "/metrics"))
+	t.Equal(getResp.status, 200)
+	t.Equal(getResp.statusText, "OK")
+	t.Equal(getResp.headers.GetOr("Content-Type", ""), CONTENT_TYPE)
+	let expectedBody = "# HELP worker_hits_total Concurrent worker hits\n" + "# TYPE worker_hits_total counter\n" + "worker_hits_total 400\n" + "# HELP worker_latency_seconds Worker latency\n" + "# TYPE worker_latency_seconds histogram\n" + "worker_latency_seconds_bucket{le=\"0.01\"} 0\n" + "worker_latency_seconds_bucket{le=\"0.1\"} 400\n" + "worker_latency_seconds_bucket{le=\"+Inf\"} 400\n" + "worker_latency_seconds_sum 25\n" + "worker_latency_seconds_count 400\n"
+	t.Equal(getResp.body, expectedBody)
+	t.Equal(getResp.headers.GetOr("Content-Length", ""), I64ToString(expectedBody.Len()))
+
+	// HEAD returns 200 OK with identical Content-Type & Content-Length and empty body
+	let headResp = reg.HandleMetrics(MakeReq("head", "/metrics"))
+	t.Equal(headResp.status, 200)
+	t.Equal(headResp.headers.GetOr("Content-Type", ""), CONTENT_TYPE)
+	t.Equal(headResp.headers.GetOr("Content-Length", ""), I64ToString(expectedBody.Len()))
+	t.Equal(headResp.body, "")
+
+	// Non-GET/HEAD methods return 405 Method Not Allowed with Allow: GET, HEAD
+	let postResp = reg.HandleMetrics(MakeReq("POST", "/metrics"))
+	t.Equal(postResp.status, 405)
+	t.Equal(postResp.headers.GetOr("Allow", ""), "GET, HEAD")
+	let deleteResp = reg.HandleMetrics(MakeReq("DELETE", "/metrics"))
+	t.Equal(deleteResp.status, 405)
+}
+
+@Test
+fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
+	let reg = match Registry.WithConstLabels(["cluster": "eu-1"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let c = match Counter.New("jobs_processed_total", "Jobs processed") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// Ensure injective series key prevents delimiter-injection collisions
+	t.Assert(!IsErrUnit(c.AddWith(["a": "1,b=\"2\""], 3.0)))
+	t.Assert(!IsErrUnit(c.AddWith(["a": "1", "b": "2"], 7.0)))
+	t.Equal(c.GetWith(["a": "1,b=\"2\""]), 3.0)
+	t.Equal(c.GetWith(["a": "1", "b": "2"]), 7.0)
+
+	t.Assert(!IsErrUnit(reg.RegisterCounter(c)))
+	// Duplicate strict registration MUST fail
+	t.Assert(IsErrUnit(reg.RegisterCounter(c)))
+	// Const-label collision MUST now be rejected on the registered standalone counter too
+	t.Assert(IsErrUnit(c.IncWith(["cluster": "us-1"])))
+
+	// Pre-existing const-label collision on standalone Gauge MUST be rejected at RegisterGauge time
+	let badG = match Gauge.New("bad_gauge", "Colliding gauge") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(badG.SetWith(["cluster": "ap-1"], 1.0)))
+	t.Assert(IsErrUnit(reg.RegisterGauge(badG)))
+
+	// Registry with reserved "le" constLabel allows Counter, rejects Histogram
+	let leReg = match Registry.WithConstLabels(["le": "custom"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let okCounterOnLe = match leReg.Counter("ok_total", "Allowed on counter") {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+	t.Assert(okCounterOnLe)
+	let badHistOnLe = match leReg.DefaultHistogram("bad_hist", "Rejected on histogram") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badHistOnLe)
+
+	// Registry with reserved "quantile" constLabel allows Gauge, rejects Summary
+	let qReg = match Registry.WithConstLabels(["quantile": "custom"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let okGaugeOnQ = match qReg.Gauge("ok_gauge", "Allowed on gauge") {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+	t.Assert(okGaugeOnQ)
+	let badSumOnQ = match qReg.DefaultSummary("bad_sum", "Rejected on summary") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badSumOnQ)
+
+	// Reset behavior across bound Labeled* handles
+	let rc = match Counter.New("reset_counter_total", "Resettable counter") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let lc = match rc.WithLabels(["worker": "alpha"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	lc.Inc()
+	t.Equal(lc.Get(), 1.0)
+	rc.Reset()
+	t.Equal(lc.Get(), 0.0)
+	lc.Inc()
+	t.Equal(lc.Get(), 1.0)
+}
+
+@Test
+fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
+	// Invalid bucket generator inputs
+	let badLin1 = match LinearBuckets(0.0, 1.0, 0) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	let badLin2 = match LinearBuckets(0.0, 0.0, 3) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	let badLin3 = match LinearBuckets(NaN(), 1.0, 3) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	let badExp1 = match ExponentialBuckets(0.0, 2.0, 3) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	let badExp2 = match ExponentialBuckets(1.0, 1.0, 3) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	let badExp3 = match ExponentialBuckets(1.0, 2.0, -1) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badLin1 && badLin2 && badLin3 && badExp1 && badExp2 && badExp3)
+
+	let reg = Registry.New()
+	let h1 = match reg.Histogram("op_seconds", "Op duration", [1.0, 0.1]) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// Same normalized bounds succeed and return shared handle
+	let h2 = match reg.Histogram("op_seconds", "Op duration", [0.1, 1.0, 0.1]) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	h1.Observe(0.05)
+	t.Equal(h2.Count(), 1)
+	// Different bounds under same name fail
+	let diffBounds = match reg.Histogram("op_seconds", "Op duration", [0.2, 2.0]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(diffBounds)
+
+	let s1 = match reg.Summary("op_summary", "Op summary", [0.0, 0.5, 1.0]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	s1.Observe(10.0)
+	s1.Observe(20.0)
+	s1.Observe(30.0)
+	t.Equal(s1.Quantile(0.0), 10.0)
+	t.Equal(s1.Quantile(0.5), 20.0)
+	t.Equal(s1.Quantile(1.0), 30.0)
+
+	// Different quantiles under same name fail
+	let diffQuants = match reg.Summary("op_summary", "Op summary", [0.5, 0.95]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(diffQuants)
+
+	// Full std.http HTTP/1.1 wire parse -> HandleMetrics -> FormatWithBody -> ParseResponse round-trip
+	let rawGet = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nAccept: text/plain\r\n\r\n"
+	let parsedReq = match http.ParseRequest(rawGet) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let resp = reg.HandleMetrics(parsedReq)
+	let wireResp = resp.FormatWithBody(parsedReq.method != "HEAD")
+	let parsedResp = match http.ParseResponse(wireResp) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(parsedResp.status, 200)
+	t.Equal(parsedResp.headers.GetOr("Content-Type", ""), CONTENT_TYPE)
+	t.Assert(parsedResp.body.Contains("op_seconds_bucket{le=\"0.1\"} 1\n"))
+	t.Assert(parsedResp.body.Contains("op_summary{quantile=\"0\"} 10\n"))
+	t.Assert(parsedResp.body.Contains("op_summary{quantile=\"0.5\"} 20\n"))
+	t.Assert(parsedResp.body.Contains("op_summary{quantile=\"1\"} 30\n"))
+}

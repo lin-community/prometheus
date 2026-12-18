@@ -1,0 +1,84 @@
+# prometheus
+
+Zero-dependency Prometheus Text Exposition Format (`0.0.4`) metrics (`Counter`, `Gauge`, `Histogram`, `Summary`) and `std.http` exporter for the [Lin](https://github.com/linlang-dev/lin) programming language.
+
+## Features
+
+- **All Four Core Prometheus Metric Types**:
+  - **`Counter`**: Monotonically increasing counters (`Inc`, `Add`, `Get`, `IncWith`, `AddWith`, `GetWith`, `WithLabels`) rejecting negative deltas and `NaN`.
+  - **`Gauge`**: Arbitrary up-and-down gauges (`Set`, `Inc`, `Dec`, `Add`, `Sub`, `Get`, `*With`, `WithLabels`) supporting finite values as well as `+Inf`, `-Inf`, and `NaN`.
+  - **`Histogram`**: Cumulative histograms (`DefaultBuckets`, `LinearBuckets`, `ExponentialBuckets`, `Observe`, `ObserveWith`, `WithLabels`) with sorted deduplicated finite bounds, automatic `le="+Inf"` bucket, `_sum`, and `_count`.
+  - **`Summary`**: Configurable quantile objectives (`DefaultQuantiles`, `Observe`, `ObserveWith`, `Quantile`, `WithLabels`) emitting `{...,quantile="..."}`, `_sum`, and `_count`.
+- **Strict Prometheus Data Model Validation & Escaping**:
+  - `ValidateMetricName` (`[a-zA-Z_:][a-zA-Z0-9_:]*`) and `ValidateLabelName` (`[a-zA-Z_][a-zA-Z0-9_]*`, rejecting reserved `__` prefixes and `le` / `quantile` collisions on `Histogram` / `Summary`).
+  - `EscapeLabelValue` (`\` -> `\\`, `"` -> `\"`, `\n` -> `\n`), `EscapeHelp` (`\` -> `\\`, `\n` -> `\n`), and spec-compliant `FormatFloat` (`+Inf`, `-Inf`, `NaN`).
+- **Deterministic Canonical Exposition**:
+  - `Registry` supports optional `namespace` prefixing and constant default labels (`WithNamespace`, `WithConstLabels`, `WithOptions`), rejects conflicting metric types or bucket/quantile definitions under the same name, and renders metric families, series, and label keys in deterministic lexicographical order with trailing `\n`.
+- **Concurrency-Safe `std.http` Integration**:
+  - `Registry`, `Counter`, `Gauge`, `Histogram`, and `Summary` are `Mutex`-backed value handles that can be safely captured and updated across concurrent `std.http.Serve` tasks.
+  - Built-in `CONTENT_TYPE` (`text/plain; version=0.0.4; charset=utf-8`), `Response()`, `HandleMetrics(req)` (`200 OK` for `GET`/`HEAD`, `405 Method Not Allowed` with `Allow: GET, HEAD` otherwise), and `Handler()`.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/prometheus" = "0.1.0"
+```
+
+```bash
+lin fetch
+```
+
+## Usage
+
+```lin
+import prometheus
+import std.http
+
+fun SetupMetrics() -> struct(prometheus.Registry, prometheus.Counter, prometheus.Gauge, prometheus.Histogram, prometheus.Summary) ! String {
+	let reg = try prometheus.Registry.WithOptions("myapp", ["env": "prod"])
+	let requests = try reg.Counter("http_requests_total", "Total HTTP requests handled.")
+	let inFlight = try reg.Gauge("http_in_flight_requests", "Current in-flight HTTP requests.")
+	let latency = try reg.DefaultHistogram("http_request_duration_seconds", "HTTP request latency in seconds.")
+	let payload = try reg.Summary("http_response_size_bytes", "HTTP response payload size in bytes.", [0.5, 0.9, 0.99])
+	.Ok(.(reg, requests, inFlight, latency, payload))
+}
+
+pub fun Main() -> I64 {
+	let .(reg, requests, inFlight, latency, payload) = match SetupMetrics() {
+		.Ok(bundle) => bundle
+		.Err(err) => {
+			Println("metrics setup error: " + err)
+			return 1
+		}
+	}
+
+	// Serve application routes alongside the /metrics scrape endpoint on 127.0.0.1:9090
+	let res = http.Serve("127.0.0.1", 9090, (req: http.Request) => {
+		if req.path == "/metrics" {
+			return reg.HandleMetrics(req)
+		}
+
+		inFlight.Inc()
+		defer { inFlight.Dec() }
+
+		let body = "hello from lin\n"
+		_ = requests.IncWith(["method": req.method, "path": req.path, "status": "200"])
+		_ = latency.ObserveWith(["path": req.path], 0.012)
+		payload.Observe(body.Len() as F64)
+		http.Response.Ok(body)
+	})
+
+	match res {
+		.Ok(_) => 0
+		.Err(err) => {
+			Println("server error: " + err)
+			1
+		}
+	}
+}
+```
+
+## License
+
+Apache-2.0
