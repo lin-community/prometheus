@@ -1074,6 +1074,121 @@ fun TestLargeDeterministicOrderingAndHeapSort(t: ^testing.Test) {
 	t.Assert(sLeft >= 0 && sRight > sLeft)
 }
 
+@Test
+fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
+	// Empty label values are legitimate data, not an error sentinel.
+	let reg = match Registry.WithConstLabels(["empty": ""]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let c = match Counter.New("attach_empty_counter_total", "Attach empty counter") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let g = match Gauge.New("attach_empty_gauge", "Attach empty gauge") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let h = match Histogram.New("attach_empty_hist_seconds", "Attach empty hist", [1.0]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let s = match Summary.New("attach_empty_summary_seconds", "Attach empty summary", [0.5]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(reg.RegisterCounter(c)))
+	t.Assert(!IsErrUnit(reg.RegisterGauge(g)))
+	t.Assert(!IsErrUnit(reg.RegisterHistogram(h)))
+	t.Assert(!IsErrUnit(reg.RegisterSummary(s)))
+	t.Assert(c.Render().Contains("attach_empty_counter_total{empty=\"\"} 0\n"))
+	t.Assert(g.Render().Contains("attach_empty_gauge{empty=\"\"} 0\n"))
+	t.Assert(h.Render().Contains("attach_empty_hist_seconds_bucket{empty=\"\",le=\"+Inf\"}"))
+	t.Assert(s.Render().Contains("attach_empty_summary_seconds_sum{empty=\"\"} 0\n"))
+
+	// Empty or invalid label keys are rejected at registry construction.
+	let emptyKey = match Registry.WithOptions("", ["": "v"]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(emptyKey)
+	let badKey = match Registry.WithOptions("", ["bad-key": "v"]) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badKey)
+
+	// Reserved keys and series conflicts still report their exact messages.
+	let pairs: List[List[LabelPair]] = []
+	pairs.Push([LabelPair{ key: "env"; value: "staging" }])
+	match FindConstLabelConflict(["x": "y"], pairs) {
+		.Some(_) => t.Assert(false)
+		.None => {}
+	}
+	match FindConstLabelConflict(["env": "prod"], pairs) {
+		.Some(msg) => t.Equal(msg, "prometheus: label \"env\" conflicts with registry constant label")
+		.None => t.Assert(false)
+	}
+	match ResolveAttachedConstLabels([:], [], ["le": "x"], "le", "") {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e, "")
+	}
+
+	// An empty reserved error message is a real error, not an empty-string sentinel success.
+	let mu = Mutex[CounterInner].New(CounterInner{
+		name: "attach_sentinel_total"
+		help: ""
+		constLabels: [:]
+		indexByKey: [:]
+		series: []
+	})
+	let attachRes = AttachConstLabelsShared[CounterInner](mu, ["le": "x"], (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+		st.constLabels = merged
+	}, "le", "")
+	match attachRes {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e, "")
+	}
+	let seenConst = box StrMapSlot{ val: [:] }
+	mu.With((st) => {
+		seenConst.val = st.constLabels
+	})
+	t.Equal(seenConst.val.Len(), 0)
+
+	// Conflicting series labels fail without mutating the metric, and valid extra labels merge.
+	let c2 = match Counter.New("attach_conflict_total", "Attach conflict") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(c2.AddWith(["env": "staging"], 1.0)))
+	match c2.AttachConstLabels(["env": "prod"]) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e, "prometheus: label \"env\" conflicts with registry constant label")
+	}
+	t.Assert(!c2.Render().Contains("env=\"prod\""))
+	t.Assert(!IsErrUnit(c2.AttachConstLabels(["region": "eu"])))
+	t.Assert(c2.Render().Contains("env=\"staging\",region=\"eu\""))
+	t.Assert(!IsErrUnit(c2.AttachConstLabels([:])))
+}
+
 fun FindSubstr(hay: String, needle: String) -> I64 {
 	if needle.Len() == 0 { return 0 }
 	if hay.Len() < needle.Len() { return -1 }

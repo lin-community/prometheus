@@ -21,6 +21,10 @@ struct StrSlot {
 	val: String
 }
 
+struct OptStrSlot {
+	val: ?String
+}
+
 struct F64Slot {
 	val: F64
 }
@@ -651,7 +655,7 @@ fun MergeConstLabels(existing: Map[String, String], extraConst: Map[String, Stri
 	merged
 }
 
-fun FindConstLabelConflict(extraConst: Map[String, String], seriesPairs: List[List[LabelPair]]) -> String {
+fun FindConstLabelConflict(extraConst: Map[String, String], seriesPairs: List[List[LabelPair]]) -> ?String {
 	var si = 0
 	for si < seriesPairs.Len() {
 		let pairs = seriesPairs[si]
@@ -659,13 +663,13 @@ fun FindConstLabelConflict(extraConst: Map[String, String], seriesPairs: List[Li
 		for pi < pairs.Len() {
 			let k = pairs[pi].key
 			if extraConst.Has(k) {
-				return "prometheus: label \"" + k + "\" conflicts with registry constant label"
+				return .Some("prometheus: label \"" + k + "\" conflicts with registry constant label")
 			}
 			pi += 1
 		}
 		si += 1
 	}
-	""
+	.None
 }
 
 /// Collects `pairs` from every series in `series` using `getPairs`.
@@ -686,9 +690,10 @@ fun ResolveAttachedConstLabels(constLabels: Map[String, String], seriesPairs: Li
 	if reservedKey.Len() > 0 && extraConst.Has(reservedKey) {
 		return .Err(reservedErr)
 	}
-	let conflict = FindConstLabelConflict(extraConst, seriesPairs)
-	if conflict != "" { return .Err(conflict) }
-	.Ok(MergeConstLabels(constLabels, extraConst))
+	match FindConstLabelConflict(extraConst, seriesPairs) {
+		.Some(conflict) => .Err(conflict)
+		.None => .Ok(MergeConstLabels(constLabels, extraConst))
+	}
 }
 
 /// Shared `AttachConstLabels` driver for every metric family: under `mu`, reads the existing
@@ -696,7 +701,7 @@ fun ResolveAttachedConstLabels(constLabels: Map[String, String], seriesPairs: Li
 /// and writes the merged constant labels back on success.
 fun AttachConstLabelsShared[T](mu: Mutex[T], extraConst: Map[String, String], readConst: (^T) -> Map[String, String], readSeriesPairs: (^T) -> List[List[LabelPair]], writeConst: (^T, Map[String, String]) -> Unit, reservedKey: String, reservedErr: String) -> Unit ! String {
 	if extraConst.Len() == 0 { return .Ok(.()) }
-	let errCell = box StrSlot{ val: "" }
+	let errCell = box OptStrSlot{ val: .None }
 	mu.With((st) => {
 		let seriesPairs = readSeriesPairs(st)
 		match ResolveAttachedConstLabels(readConst(st), seriesPairs, extraConst, reservedKey, reservedErr) {
@@ -704,12 +709,14 @@ fun AttachConstLabelsShared[T](mu: Mutex[T], extraConst: Map[String, String], re
 				writeConst(st, merged)
 			}
 			.Err(e) => {
-				errCell.val = e
+				errCell.val = .Some(e)
 			}
 		}
 	})
-	if errCell.val != "" { return .Err(errCell.val) }
-	.Ok(.())
+	match errCell.val {
+		.Some(e) => .Err(e)
+		.None => .Ok(.())
+	}
 }
 
 // ============================================================================
