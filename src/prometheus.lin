@@ -11,6 +11,9 @@ const KIND_GAUGE: I64 = 2
 const KIND_HISTOGRAM: I64 = 3
 const KIND_SUMMARY: I64 = 4
 
+const RESERVED_LE_ERR: String = "prometheus: constant label \"le\" is reserved for histogram buckets"
+const RESERVED_QUANTILE_ERR: String = "prometheus: constant label \"quantile\" is reserved for summary quantiles"
+
 /// Default maximum number of raw numeric samples retained per `Summary` series for quantile estimation.
 pub const DEFAULT_SUMMARY_MAX_SAMPLES: I64 = 10000
 
@@ -688,6 +691,27 @@ fun ResolveAttachedConstLabels(constLabels: Map[String, String], seriesPairs: Li
 	.Ok(MergeConstLabels(constLabels, extraConst))
 }
 
+/// Shared `AttachConstLabels` driver for every metric family: under `mu`, reads the existing
+/// constant labels and series label pairs, validates `extraConst` via `ResolveAttachedConstLabels`,
+/// and writes the merged constant labels back on success.
+fun AttachConstLabelsShared[T](mu: Mutex[T], extraConst: Map[String, String], readConst: (^T) -> Map[String, String], readSeriesPairs: (^T) -> List[List[LabelPair]], writeConst: (^T, Map[String, String]) -> Unit, reservedKey: String, reservedErr: String) -> Unit ! String {
+	if extraConst.Len() == 0 { return .Ok(.()) }
+	let errCell = box StrSlot{ val: "" }
+	mu.With((st) => {
+		let seriesPairs = readSeriesPairs(st)
+		match ResolveAttachedConstLabels(readConst(st), seriesPairs, extraConst, reservedKey, reservedErr) {
+			.Ok(merged) => {
+				writeConst(st, merged)
+			}
+			.Err(e) => {
+				errCell.val = e
+			}
+		}
+	})
+	if errCell.val != "" { return .Err(errCell.val) }
+	.Ok(.())
+}
+
 // ============================================================================
 // Counter
 // ============================================================================
@@ -1026,23 +1050,9 @@ def Counter {
 	}
 
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
-		if extraConst.Len() == 0 { return .Ok(.()) }
-		let errCell = box StrSlot{ val: "" }
-		self.mu.With((st) => {
-			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
-			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "", "") {
-				.Ok(merged) => {
-					var cur = *st
-					cur.constLabels = merged
-					*st = cur
-				}
-				.Err(e) => {
-					errCell.val = e
-				}
-			}
-		})
-		if errCell.val != "" { return .Err(errCell.val) }
-		.Ok(.())
+		AttachConstLabelsShared[CounterInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+			st.constLabels = merged
+		}, "", "")
 	}
 
 	/// Renders this counter family in Prometheus `0.0.4` text exposition format.
@@ -1445,23 +1455,9 @@ def Gauge {
 	}
 
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
-		if extraConst.Len() == 0 { return .Ok(.()) }
-		let errCell = box StrSlot{ val: "" }
-		self.mu.With((st) => {
-			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
-			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "", "") {
-				.Ok(merged) => {
-					var cur = *st
-					cur.constLabels = merged
-					*st = cur
-				}
-				.Err(e) => {
-					errCell.val = e
-				}
-			}
-		})
-		if errCell.val != "" { return .Err(errCell.val) }
-		.Ok(.())
+		AttachConstLabelsShared[GaugeInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+			st.constLabels = merged
+		}, "", "")
 	}
 
 	/// Renders this gauge family in Prometheus `0.0.4` text exposition format.
@@ -1969,23 +1965,9 @@ def Histogram {
 	}
 
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
-		if extraConst.Len() == 0 { return .Ok(.()) }
-		let errCell = box StrSlot{ val: "" }
-		self.mu.With((st) => {
-			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
-			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "le", "prometheus: constant label \"le\" is reserved for histogram buckets") {
-				.Ok(merged) => {
-					var cur = *st
-					cur.constLabels = merged
-					*st = cur
-				}
-				.Err(e) => {
-					errCell.val = e
-				}
-			}
-		})
-		if errCell.val != "" { return .Err(errCell.val) }
-		.Ok(.())
+		AttachConstLabelsShared[HistogramInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+			st.constLabels = merged
+		}, "le", RESERVED_LE_ERR)
 	}
 
 	/// Renders this histogram family in Prometheus `0.0.4` text exposition format.
@@ -2650,23 +2632,9 @@ def Summary {
 	}
 
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
-		if extraConst.Len() == 0 { return .Ok(.()) }
-		let errCell = box StrSlot{ val: "" }
-		self.mu.With((st) => {
-			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
-			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "quantile", "prometheus: constant label \"quantile\" is reserved for summary quantiles") {
-				.Ok(merged) => {
-					var cur = *st
-					cur.constLabels = merged
-					*st = cur
-				}
-				.Err(e) => {
-					errCell.val = e
-				}
-			}
-		})
-		if errCell.val != "" { return .Err(errCell.val) }
-		.Ok(.())
+		AttachConstLabelsShared[SummaryInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+			st.constLabels = merged
+		}, "quantile", RESERVED_QUANTILE_ERR)
 	}
 
 	/// Renders this summary family in Prometheus `0.0.4` text exposition format.
@@ -3131,13 +3099,13 @@ def Registry {
 	/// Strictly registers a standalone `Histogram` under its name, failing if any metric with that name already exists or `constLabels` contains `"le"`.
 
 	pub fun RegisterHistogram(self, histogram: Histogram) -> Unit ! String {
-		self.RegisterStandalone(histogram.Name(), "le", "prometheus: constant label \"le\" is reserved for histogram buckets", (lbls: Map[String, String]) => histogram.AttachConstLabels(lbls), () => .HistogramEntry(histogram))
+		self.RegisterStandalone(histogram.Name(), "le", RESERVED_LE_ERR, (lbls: Map[String, String]) => histogram.AttachConstLabels(lbls), () => .HistogramEntry(histogram))
 	}
 
 	/// Strictly registers a standalone `Summary` under its name, failing if any metric with that name already exists or `constLabels` contains `"quantile"`.
 
 	pub fun RegisterSummary(self, summary: Summary) -> Unit ! String {
-		self.RegisterStandalone(summary.Name(), "quantile", "prometheus: constant label \"quantile\" is reserved for summary quantiles", (lbls: Map[String, String]) => summary.AttachConstLabels(lbls), () => .SummaryEntry(summary))
+		self.RegisterStandalone(summary.Name(), "quantile", RESERVED_QUANTILE_ERR, (lbls: Map[String, String]) => summary.AttachConstLabels(lbls), () => .SummaryEntry(summary))
 	}
 
 	/// Renders all registered metric families in deterministic Prometheus Text Exposition Format `0.0.4`.

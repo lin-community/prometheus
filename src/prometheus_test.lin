@@ -512,6 +512,30 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	t.Assert(!IsErrUnit(badG.SetWith(["cluster": "ap-1"], 1.0)))
 	t.Assert(IsErrUnit(reg.RegisterGauge(badG)))
 
+	// Pre-existing const-label collisions on standalone Histogram / Summary MUST be rejected at Register* time too
+	let badH = match Histogram.New("bad_hist", "Colliding histogram", [1.0]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(badH.ObserveWith(["cluster": "eu-2"], 0.5)))
+	t.Assert(IsErrUnit(reg.RegisterHistogram(badH)))
+	let badS = match Summary.New("bad_summary", "Colliding summary", [0.5]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(badS.ObserveWith(["cluster": "eu-3"], 1.5)))
+	t.Assert(IsErrUnit(reg.RegisterSummary(badS)))
+	// Failed attach must not insert an entry or partially mutate the metric
+	t.Equal(reg.MetricCount(), 1)
+	t.Assert(!badH.Render().Contains("eu-1"))
+	t.Assert(!badS.Render().Contains("eu-1"))
+
 	// Registry with reserved "le" constLabel allows Counter, rejects Histogram
 	let leReg = match Registry.WithConstLabels(["le": "custom"]) {
 		.Ok(r) => r
