@@ -837,12 +837,12 @@ def Counter {
 		_ = try ValidateMetricName(name)
 		.Ok(Counter{
 			mu: Mutex[CounterInner].New(CounterInner{
-			name: name
-			help: help
-			constLabels: [:]
-			indexByKey: [:]
-			series: []
-		})
+				name: name
+				help: help
+				constLabels: [:]
+				indexByKey: [:]
+				series: []
+			})
 		})
 	}
 
@@ -850,12 +850,12 @@ def Counter {
 		_ = try ValidateMetricName(name)
 		.Ok(Counter{
 			mu: Mutex[CounterInner].New(CounterInner{
-			name: name
-			help: help
-			constLabels: CloneMap(constLabels)
-			indexByKey: [:]
-			series: []
-		})
+				name: name
+				help: help
+				constLabels: CloneMap(constLabels)
+				indexByKey: [:]
+				series: []
+			})
 		})
 	}
 
@@ -1190,12 +1190,12 @@ def Gauge {
 		_ = try ValidateMetricName(name)
 		.Ok(Gauge{
 			mu: Mutex[GaugeInner].New(GaugeInner{
-			name: name
-			help: help
-			constLabels: [:]
-			indexByKey: [:]
-			series: []
-		})
+				name: name
+				help: help
+				constLabels: [:]
+				indexByKey: [:]
+				series: []
+			})
 		})
 	}
 
@@ -1203,12 +1203,12 @@ def Gauge {
 		_ = try ValidateMetricName(name)
 		.Ok(Gauge{
 			mu: Mutex[GaugeInner].New(GaugeInner{
-			name: name
-			help: help
-			constLabels: CloneMap(constLabels)
-			indexByKey: [:]
-			series: []
-		})
+				name: name
+				help: help
+				constLabels: CloneMap(constLabels)
+				indexByKey: [:]
+				series: []
+			})
 		})
 	}
 
@@ -1749,13 +1749,13 @@ def Histogram {
 		let bounds = try NormalizeHistogramBounds(buckets)
 		.Ok(Histogram{
 			mu: Mutex[HistogramInner].New(HistogramInner{
-			name: name
-			help: help
-			bounds: bounds
-			constLabels: CloneMap(constLabels)
-			indexByKey: [:]
-			series: []
-		})
+				name: name
+				help: help
+				bounds: bounds
+				constLabels: CloneMap(constLabels)
+				indexByKey: [:]
+				series: []
+			})
 		})
 	}
 
@@ -2329,15 +2329,15 @@ def Summary {
 		let normQuantiles = try NormalizeSummaryQuantiles(quantiles)
 		.Ok(Summary{
 			mu: Mutex[SummaryInner].New(SummaryInner{
-			name: name
-			help: help
-			quantiles: normQuantiles
-			constLabels: CloneMap(constLabels)
-			indexByKey: [:]
-			series: []
-			maxSamples: maxSamples
-			rngState: 1
-		})
+				name: name
+				help: help
+				quantiles: normQuantiles
+				constLabels: CloneMap(constLabels)
+				indexByKey: [:]
+				series: []
+				maxSamples: maxSamples
+				rngState: 1
+			})
 		})
 	}
 
@@ -2850,10 +2850,10 @@ def Registry {
 		}
 		.Ok(Registry{
 			mu: Mutex[RegistryInner].New(RegistryInner{
-			namespace: namespace
-			constLabels: CloneMap(constLabels)
-			entries: [:]
-		})
+				namespace: namespace
+				constLabels: CloneMap(constLabels)
+				entries: [:]
+			})
 		})
 	}
 
