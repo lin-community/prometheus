@@ -8,15 +8,26 @@ Zero-dependency Prometheus Text Exposition Format (`0.0.4`) metrics (`Counter`, 
   - **`Counter`**: Monotonically increasing counters (`Inc`, `Add`, `Get`, `IncWith`, `AddWith`, `GetWith`, `WithLabels`) rejecting negative deltas and `NaN`.
   - **`Gauge`**: Arbitrary up-and-down gauges (`Set`, `Inc`, `Dec`, `Add`, `Sub`, `Get`, `*With`, `WithLabels`) supporting finite values as well as `+Inf`, `-Inf`, and `NaN`.
   - **`Histogram`**: Cumulative histograms (`DefaultBuckets`, `LinearBuckets`, `ExponentialBuckets`, `Observe`, `ObserveWith`, `WithLabels`) with sorted deduplicated finite bounds, automatic `le="+Inf"` bucket, `_sum`, and `_count`.
-  - **`Summary`**: Configurable quantile objectives (`DefaultQuantiles`, `Observe`, `ObserveWith`, `Quantile`, `WithLabels`) emitting `{...,quantile="..."}`, `_sum`, and `_count`.
+  - **`Summary`**: Configurable quantile objectives (`DefaultQuantiles`, `Observe`, `ObserveWith`, `Quantile`, `WithLabels`) emitting `{...,quantile="..."}`, `_sum`, and `_count`. Retains at most `DEFAULT_SUMMARY_MAX_SAMPLES` (10,000) sorted numeric samples per series via reservoir sampling (`NewWithMaxSamples` configures the cap) so scrape-time rendering and quantile queries stay bounded.
 - **Strict Prometheus Data Model Validation & Escaping**:
   - `ValidateMetricName` (`[a-zA-Z_:][a-zA-Z0-9_:]*`) and `ValidateLabelName` (`[a-zA-Z_][a-zA-Z0-9_]*`, rejecting reserved `__` prefixes and `le` / `quantile` collisions on `Histogram` / `Summary`).
   - `EscapeLabelValue` (`\` -> `\\`, `"` -> `\"`, `\n` -> `\n`), `EscapeHelp` (`\` -> `\\`, `\n` -> `\n`), and spec-compliant `FormatFloat` (`+Inf`, `-Inf`, `NaN`).
+- **Low-Allocation Hot Path**:
+  - `Counter` / `Gauge` / `Histogram` / `Summary` expose reusable `Labeled*` handles via `WithLabels` so hot-path updates skip label validation, sorting, and series-key encoding.
+  - `LabelSet.New(labels)` pre-validates label names and caches canonical pairs + the injective series key for reuse through `*WithSet` / `WithLabelSet` methods (`AddWithSet`, `IncWithSet`, `GetWithSet`, `SetWithSet`, `ObserveWithSet`, `QuantileWithSet`, ...).
 - **Deterministic Canonical Exposition**:
   - `Registry` supports optional `namespace` prefixing and constant default labels (`WithNamespace`, `WithConstLabels`, `WithOptions`), rejects conflicting metric types or bucket/quantile definitions under the same name, and renders metric families, series, and label keys in deterministic lexicographical order with trailing `\n`.
 - **Concurrency-Safe `std.http` Integration**:
   - `Registry`, `Counter`, `Gauge`, `Histogram`, and `Summary` are `Mutex`-backed value handles that can be safely captured and updated across concurrent `std.http.Serve` tasks.
   - Built-in `CONTENT_TYPE` (`text/plain; version=0.0.4; charset=utf-8`), `Response()`, `HandleMetrics(req)` (`200 OK` for `GET`/`HEAD`, `405 Method Not Allowed` with `Allow: GET, HEAD` otherwise), and `Handler()`.
+
+## Benchmarks
+
+```bash
+lin bench --samples 5 --time 500ms
+```
+
+Covers the labeled handle hot path (`WithLabels`), raw `*With`, `LabelSet` (`*WithSet`), capped `Summary` observe + render, and full `Registry.Render` with const labels and multiple metric families.
 
 ## Installation
 
