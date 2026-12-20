@@ -665,6 +665,29 @@ fun FindConstLabelConflict(extraConst: Map[String, String], seriesPairs: List[Li
 	""
 }
 
+/// Collects `pairs` from every series in `series` using `getPairs`.
+fun CollectSeriesLabelPairs[T](series: List[T], getPairs: (T) -> List[LabelPair]) -> List[List[LabelPair]] {
+	let out: List[List[LabelPair]] = []
+	var i = 0
+	for i < series.Len() {
+		out.Push(getPairs(series[i]))
+		i += 1
+	}
+	out
+}
+
+/// Shared implementation for `AttachConstLabels`: validates reserved keys and series conflicts,
+/// then merges `extraConst` into `constLabels` (returns the merged map).
+fun ResolveAttachedConstLabels(constLabels: Map[String, String], seriesPairs: List[List[LabelPair]], extraConst: Map[String, String], reservedKey: String, reservedErr: String) -> Map[String, String] ! String {
+	if extraConst.Len() == 0 { return .Ok(constLabels) }
+	if reservedKey.Len() > 0 && extraConst.Has(reservedKey) {
+		return .Err(reservedErr)
+	}
+	let conflict = FindConstLabelConflict(extraConst, seriesPairs)
+	if conflict != "" { return .Err(conflict) }
+	.Ok(MergeConstLabels(constLabels, extraConst))
+}
+
 // ============================================================================
 // Counter
 // ============================================================================
@@ -1006,17 +1029,16 @@ def Counter {
 		if extraConst.Len() == 0 { return .Ok(.()) }
 		let errCell = box StrSlot{ val: "" }
 		self.mu.With((st) => {
-			var seriesPairs: List[List[LabelPair]] = []
-			var si = 0
-			for si < st.series.Len() {
-				seriesPairs.Push(st.series[si].pairs)
-				si += 1
-			}
-			errCell.val = FindConstLabelConflict(extraConst, seriesPairs)
-			if errCell.val == "" {
-				var cur = *st
-				cur.constLabels = MergeConstLabels(st.constLabels, extraConst)
-				*st = cur
+			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
+			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "", "") {
+				.Ok(merged) => {
+					var cur = *st
+					cur.constLabels = merged
+					*st = cur
+				}
+				.Err(e) => {
+					errCell.val = e
+				}
 			}
 		})
 		if errCell.val != "" { return .Err(errCell.val) }
@@ -1426,17 +1448,16 @@ def Gauge {
 		if extraConst.Len() == 0 { return .Ok(.()) }
 		let errCell = box StrSlot{ val: "" }
 		self.mu.With((st) => {
-			var seriesPairs: List[List[LabelPair]] = []
-			var si = 0
-			for si < st.series.Len() {
-				seriesPairs.Push(st.series[si].pairs)
-				si += 1
-			}
-			errCell.val = FindConstLabelConflict(extraConst, seriesPairs)
-			if errCell.val == "" {
-				var cur = *st
-				cur.constLabels = MergeConstLabels(st.constLabels, extraConst)
-				*st = cur
+			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
+			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "", "") {
+				.Ok(merged) => {
+					var cur = *st
+					cur.constLabels = merged
+					*st = cur
+				}
+				.Err(e) => {
+					errCell.val = e
+				}
 			}
 		})
 		if errCell.val != "" { return .Err(errCell.val) }
@@ -1949,22 +1970,18 @@ def Histogram {
 
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
 		if extraConst.Len() == 0 { return .Ok(.()) }
-		if extraConst.Has("le") {
-			return .Err("prometheus: constant label \"le\" is reserved for histogram buckets")
-		}
 		let errCell = box StrSlot{ val: "" }
 		self.mu.With((st) => {
-			var seriesPairs: List[List[LabelPair]] = []
-			var si = 0
-			for si < st.series.Len() {
-				seriesPairs.Push(st.series[si].pairs)
-				si += 1
-			}
-			errCell.val = FindConstLabelConflict(extraConst, seriesPairs)
-			if errCell.val == "" {
-				var cur = *st
-				cur.constLabels = MergeConstLabels(st.constLabels, extraConst)
-				*st = cur
+			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
+			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "le", "prometheus: constant label \"le\" is reserved for histogram buckets") {
+				.Ok(merged) => {
+					var cur = *st
+					cur.constLabels = merged
+					*st = cur
+				}
+				.Err(e) => {
+					errCell.val = e
+				}
 			}
 		})
 		if errCell.val != "" { return .Err(errCell.val) }
@@ -2023,6 +2040,8 @@ def LabeledHistogram {
 struct SummarySeries {
 	pairs: List[LabelPair]
 	samples: List[F64]
+	sorted: List[F64]
+	sortedValid: Bool
 	sum: F64
 	count: I64
 	sampleSeen: I64
@@ -2098,39 +2117,34 @@ fun ComputeSortedQuantile(sorted: List[F64], q: F64) -> F64 {
 	sorted[rank - 1]
 }
 
-fun InsertSortedF64(var sorted: List[F64], v: F64) {
-	let n = sorted.Len()
-	var lo = 0
-	var hi = n
-	for lo < hi {
-		let mid = (lo + hi) / 2
-		if sorted[mid] <= v {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	sorted.Push(v)
-	var i = n
-	for i > lo {
-		sorted.Set(i, sorted[i - 1])
-		i -= 1
-	}
-	sorted.Set(lo, v)
+/// Returns the cached sorted view of a summary reservoir, rebuilding it lazily after observations.
+fun EnsureSummarySorted(var series: SummarySeries) -> List[F64] {
+	if series.sortedValid { return series.sorted }
+	var next = CloneF64List(series.samples)
+	SortF64List(var next)
+	series.sorted = next
+	series.sortedValid = true
+	next
 }
 
-fun RemoveAtF64(var list: List[F64], idx: I64) {
-	let n = list.Len()
-	var i = idx
-	for i + 1 < n {
-		list.Set(i, list[i + 1])
-		i += 1
-	}
-	_ = list.Pop()
-}
-
+/// Advances the Summary reservoir PRNG using SplitMix64 mixing (full 64-bit state).
 fun NextSummaryRng(state: I64) -> I64 {
-	state * 1103515245 + 12345 & 0x7FFFFFFF
+	var z = state as U64 + 0x9E3779B97F4A7C15u64
+	z = (z ^ z >> 30u64) * 0xBF58476D1CE4E5B9u64
+	z = (z ^ z >> 27u64) * 0x94D049BB133111EBu64
+	z = z ^ z >> 31u64
+	z as I64
+}
+
+/// Maps PRNG state to an unbiased sample index in `0..bound` (high 63 bits + rejection).
+fun NextSummaryBound(state: I64, bound: I64) -> I64 {
+	if bound <= 1 { return 0 }
+	let n = bound as U64
+	let raw = state as U64 >> 1u64
+	let limit = 0x7FFFFFFFFFFFFFFFu64 / n * n
+	if raw < limit { return (raw % n) as I64 }
+	let remixed = NextSummaryRng(state) as U64 >> 1u64
+	(remixed % n) as I64
 }
 
 fun ComputeSeriesQuantiles(sortedSamples: List[F64], quantiles: List[F64]) -> List[F64] {
@@ -2162,9 +2176,12 @@ fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs:
 		targetIdx = list.Len()
 		idxMap.Set(seriesKey, targetIdx)
 		let emptySamples: List[F64] = []
+		let emptySorted: List[F64] = []
 		list.Push(SummarySeries{
 			pairs: pairs
 			samples: emptySamples
+			sorted: emptySorted
+			sortedValid: true
 			sum: 0.0
 			count: 0
 			sampleSeen: 0
@@ -2178,19 +2195,20 @@ fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs:
 		if !IsNaN(v) {
 			sampleSeen += 1
 			if samples.Len() < st.maxSamples {
-				InsertSortedF64(var samples, v)
+				samples.Push(v)
 			} else {
 				rngState = NextSummaryRng(rngState)
-				let j = rngState % sampleSeen
+				let j = NextSummaryBound(rngState, sampleSeen)
 				if j < st.maxSamples {
-					RemoveAtF64(var samples, j)
-					InsertSortedF64(var samples, v)
+					samples.Set(j, v)
 				}
 			}
 		}
 		list.Set(targetIdx, SummarySeries{
 			pairs: cur.pairs
 			samples: samples
+			sorted: cur.sorted
+			sortedValid: false
 			sum: cur.sum + v
 			count: cur.count + 1
 			sampleSeen: sampleSeen
@@ -2237,26 +2255,29 @@ fun SortSummaryRows(var rows: List[SummaryRenderRow]) {
 fun RenderSummaryToBuilder(summary: Summary, extraConstLabels: Map[String, String], sb: StringBuilder) {
 	let cell = box StrSlot{ val: "" }
 	summary.mu.With((st) => {
+		var cur = *st
 		let localSb = StringBuilder.New()
-		AppendMetricHeader(localSb, st.name, st.help, "summary")
-		let constPairs = ConstLabelPairsForRender(st.constLabels, extraConstLabels)
-		let qLen = st.quantiles.Len()
+		AppendMetricHeader(localSb, cur.name, cur.help, "summary")
+		let constPairs = ConstLabelPairsForRender(cur.constLabels, extraConstLabels)
+		let qLen = cur.quantiles.Len()
 		var rows: List[SummaryRenderRow] = []
-		if st.series.Len() == 0 {
+		if cur.series.Len() == 0 {
 			let emptySamples: List[F64] = []
 			rows.Push(SummaryRenderRow{
 				merged: constPairs
-				quantileVals: ComputeSeriesQuantiles(emptySamples, st.quantiles)
+				quantileVals: ComputeSeriesQuantiles(emptySamples, cur.quantiles)
 				sum: 0.0
 				count: 0
 			})
 		} else {
 			var i = 0
-			for i < st.series.Len() {
-				let s = st.series[i]
+			for i < cur.series.Len() {
+				var s = cur.series[i]
+				let sorted = EnsureSummarySorted(var s)
+				cur.series.Set(i, s)
 				rows.Push(SummaryRenderRow{
 					merged: MergeSortedLabelPairs(constPairs, s.pairs)
-					quantileVals: ComputeSeriesQuantiles(s.samples, st.quantiles)
+					quantileVals: ComputeSeriesQuantiles(sorted, cur.quantiles)
 					sum: s.sum
 					count: s.count
 				})
@@ -2264,21 +2285,22 @@ fun RenderSummaryToBuilder(summary: Summary, extraConstLabels: Map[String, Strin
 			}
 			SortSummaryRows(var rows)
 		}
-		let sumName = st.name + "_sum"
-		let countName = st.name + "_count"
+		let sumName = cur.name + "_sum"
+		let countName = cur.name + "_count"
 		var r = 0
 		for r < rows.Len() {
 			let row = rows[r]
 			let baseLabels = FormatLabelPairsBody(row.merged)
 			var qi = 0
 			for qi < qLen {
-				AppendSampleLineQuantileF64(localSb, st.name, baseLabels, st.quantiles[qi], row.quantileVals[qi])
+				AppendSampleLineQuantileF64(localSb, cur.name, baseLabels, cur.quantiles[qi], row.quantileVals[qi])
 				qi += 1
 			}
 			AppendSampleLineF64(localSb, sumName, baseLabels, "", "", row.sum)
 			AppendSampleLineI64(localSb, countName, baseLabels, "", "", row.count)
 			r += 1
 		}
+		*st = cur
 		cell.val = localSb.Build()
 	})
 	sb.Append(cell.val)
@@ -2539,9 +2561,13 @@ def Summary {
 		let out = box F64Slot{ val: NaN() }
 		self.mu.With((st) => {
 			if let .Some(idx) = st.indexByKey.Get(labels.key) {
-				let s = st.series[idx]
+				var s = st.series[idx]
 				if s.samples.Len() > 0 {
-					out.val = ComputeSortedQuantile(s.samples, q)
+					let sorted = EnsureSummarySorted(var s)
+					out.val = ComputeSortedQuantile(sorted, q)
+					var cur = *st
+					cur.series.Set(idx, s)
+					*st = cur
 				}
 			}
 		})
@@ -2577,9 +2603,13 @@ def Summary {
 		let out = box F64Slot{ val: NaN() }
 		self.mu.With((st) => {
 			if let .Some(idx) = st.indexByKey.Get(key) {
-				let s = st.series[idx]
+				var s = st.series[idx]
 				if s.samples.Len() > 0 {
-					out.val = ComputeSortedQuantile(s.samples, q)
+					let sorted = EnsureSummarySorted(var s)
+					out.val = ComputeSortedQuantile(sorted, q)
+					var cur = *st
+					cur.series.Set(idx, s)
+					*st = cur
 				}
 			}
 		})
@@ -2621,22 +2651,18 @@ def Summary {
 
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
 		if extraConst.Len() == 0 { return .Ok(.()) }
-		if extraConst.Has("quantile") {
-			return .Err("prometheus: constant label \"quantile\" is reserved for summary quantiles")
-		}
 		let errCell = box StrSlot{ val: "" }
 		self.mu.With((st) => {
-			var seriesPairs: List[List[LabelPair]] = []
-			var si = 0
-			for si < st.series.Len() {
-				seriesPairs.Push(st.series[si].pairs)
-				si += 1
-			}
-			errCell.val = FindConstLabelConflict(extraConst, seriesPairs)
-			if errCell.val == "" {
-				var cur = *st
-				cur.constLabels = MergeConstLabels(st.constLabels, extraConst)
-				*st = cur
+			let seriesPairs = CollectSeriesLabelPairs(st.series, (s) => s.pairs)
+			match ResolveAttachedConstLabels(st.constLabels, seriesPairs, extraConst, "quantile", "prometheus: constant label \"quantile\" is reserved for summary quantiles") {
+				.Ok(merged) => {
+					var cur = *st
+					cur.constLabels = merged
+					*st = cur
+				}
+				.Err(e) => {
+					errCell.val = e
+				}
 			}
 		})
 		if errCell.val != "" { return .Err(errCell.val) }
@@ -2694,9 +2720,13 @@ def LabeledSummary {
 		let out = box F64Slot{ val: NaN() }
 		self.summary.mu.With((st) => {
 			if let .Some(idx) = st.indexByKey.Get(self.seriesKey) {
-				let s = st.series[idx]
+				var s = st.series[idx]
 				if s.samples.Len() > 0 {
-					out.val = ComputeSortedQuantile(s.samples, q)
+					let sorted = EnsureSummarySorted(var s)
+					out.val = ComputeSortedQuantile(sorted, q)
+					var cur = *st
+					cur.series.Set(idx, s)
+					*st = cur
 				}
 			}
 		})
@@ -3078,40 +3108,36 @@ def Registry {
 		self.Summary(name, help, DefaultQuantiles())
 	}
 
+	/// Shared implementation for `Register*`: checks the registry name/reserved key, attaches
+	/// registry constant labels, and inserts the metric entry.
+	fun RegisterStandalone(self, mName: String, reservedKey: String, reservedErr: String, attach: (Map[String, String]) -> Unit ! String, makeEntry: () -> MetricEntry) -> Unit ! String {
+		let constLabels = try self.PrepareConstLabels(mName, reservedKey, reservedErr)
+		try attach(constLabels)
+		self.InsertEntry(mName, makeEntry())
+	}
+
 	/// Strictly registers a standalone `Counter` under its name, failing if any metric with that name already exists.
 
 	pub fun RegisterCounter(self, counter: Counter) -> Unit ! String {
-		let mName = counter.Name()
-		let constLabels = try self.PrepareConstLabels(mName, "", "")
-		_ = try counter.AttachConstLabels(constLabels)
-		self.InsertEntry(mName, .CounterEntry(counter))
+		self.RegisterStandalone(counter.Name(), "", "", (lbls: Map[String, String]) => counter.AttachConstLabels(lbls), () => .CounterEntry(counter))
 	}
 
 	/// Strictly registers a standalone `Gauge` under its name, failing if any metric with that name already exists.
 
 	pub fun RegisterGauge(self, gauge: Gauge) -> Unit ! String {
-		let mName = gauge.Name()
-		let constLabels = try self.PrepareConstLabels(mName, "", "")
-		_ = try gauge.AttachConstLabels(constLabels)
-		self.InsertEntry(mName, .GaugeEntry(gauge))
+		self.RegisterStandalone(gauge.Name(), "", "", (lbls: Map[String, String]) => gauge.AttachConstLabels(lbls), () => .GaugeEntry(gauge))
 	}
 
 	/// Strictly registers a standalone `Histogram` under its name, failing if any metric with that name already exists or `constLabels` contains `"le"`.
 
 	pub fun RegisterHistogram(self, histogram: Histogram) -> Unit ! String {
-		let mName = histogram.Name()
-		let constLabels = try self.PrepareConstLabels(mName, "le", "prometheus: constant label \"le\" is reserved for histogram buckets")
-		_ = try histogram.AttachConstLabels(constLabels)
-		self.InsertEntry(mName, .HistogramEntry(histogram))
+		self.RegisterStandalone(histogram.Name(), "le", "prometheus: constant label \"le\" is reserved for histogram buckets", (lbls: Map[String, String]) => histogram.AttachConstLabels(lbls), () => .HistogramEntry(histogram))
 	}
 
 	/// Strictly registers a standalone `Summary` under its name, failing if any metric with that name already exists or `constLabels` contains `"quantile"`.
 
 	pub fun RegisterSummary(self, summary: Summary) -> Unit ! String {
-		let mName = summary.Name()
-		let constLabels = try self.PrepareConstLabels(mName, "quantile", "prometheus: constant label \"quantile\" is reserved for summary quantiles")
-		_ = try summary.AttachConstLabels(constLabels)
-		self.InsertEntry(mName, .SummaryEntry(summary))
+		self.RegisterStandalone(summary.Name(), "quantile", "prometheus: constant label \"quantile\" is reserved for summary quantiles", (lbls: Map[String, String]) => summary.AttachConstLabels(lbls), () => .SummaryEntry(summary))
 	}
 
 	/// Renders all registered metric families in deterministic Prometheus Text Exposition Format `0.0.4`.

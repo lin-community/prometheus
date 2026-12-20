@@ -298,7 +298,6 @@ fun TestSummaryQuantilesAndQuantileCollision(t: ^testing.Test) {
 	t.Assert(badQ3)
 
 	let s = match Summary.New("rpc_duration_ms", "RPC latency in ms", [0.99, 0.5, 0.9, 0.5]) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -346,7 +345,6 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	t.Equal(emptyReg.MetricCount(), 0)
 
 	let reg = match Registry.WithOptions("lin_app", ["service": "gateway", "env": "prod"]) {
-
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e)
@@ -357,7 +355,6 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	t.Equal(reg.Namespace(), "lin_app")
 
 	let reqs = match reg.Counter("requests_total", "Total requests") {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e)
@@ -397,7 +394,6 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	t.Assert(IsErrUnit(reqs.IncWith(["env": "staging"])))
 
 	let active = match reg.Gauge("active_conns", "Active connections") {
-
 		.Ok(g) => g
 		.Err(e) => {
 			t.Fail(e)
@@ -486,7 +482,6 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	}
 
 	let c = match Counter.New("jobs_processed_total", "Jobs processed") {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -633,7 +628,6 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	t.Assert(diffBounds)
 
 	let s1 = match reg.Summary("op_summary", "Op summary", [0.0, 0.5, 1.0]) {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
@@ -863,7 +857,6 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	t.Assert(badMaxNeg)
 
 	let defaultS = match Summary.New("default_cap_summary", "Default cap", [0.5]) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -874,7 +867,6 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	t.Equal(defaultS.MaxSamples(), DEFAULT_SUMMARY_MAX_SAMPLES)
 
 	let s = match Summary.NewWithMaxSamples("capped_summary", "Capped", [0.0, 0.5, 1.0], 5) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
@@ -932,6 +924,56 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	nanS.Observe(2.0)
 	t.Equal(nanS.SampleCount(), 1)
 	t.Equal(nanS.Quantile(0.5), 2.0)
+}
+
+@Test
+fun TestSummaryReservoirRngUniformityAndLazySortedCache(t: ^testing.Test) {
+	// SplitMix64-based bound selection should be roughly uniform across residues (no low-bit bias).
+	let counts: List[I64] = [0, 0, 0, 0, 0, 0, 0, 0]
+	var state: I64 = 1
+	var i: I64 = 0
+	for i < 8000 {
+		state = NextSummaryRng(state)
+		let j = NextSummaryBound(state, 8)
+		t.Assert(j >= 0 && j < 8, "bound index in range")
+		counts[j] = counts[j] + 1
+		i += 1
+	}
+	var ri: I64 = 0
+	for ri < 8 {
+		t.Assert(counts[ri] > 700, "residue " + I64ToString(ri) + " under-sampled: " + I64ToString(counts[ri]))
+		t.Assert(counts[ri] < 1300, "residue " + I64ToString(ri) + " over-sampled: " + I64ToString(counts[ri]))
+		ri += 1
+	}
+
+	// Reservoir overwrite path (samples cap 16, 200 observations) keeps exact count/sum/cap
+	// and lazily refreshes sorted quantiles with stable repeated render output.
+	let s = match Summary.NewWithMaxSamples("rng_reservoir_summary", "Reservoir", [0.0, 0.5, 1.0], 16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var k: I64 = 1
+	for k <= 200 {
+		s.Observe(k as F64)
+		k += 1
+	}
+	t.Equal(s.Count(), 200)
+	t.Equal(s.Sum(), 20100.0)
+	t.Equal(s.SampleCount(), 16)
+	let q0 = s.Quantile(0.0)
+	let q50 = s.Quantile(0.5)
+	let q100 = s.Quantile(1.0)
+	t.Assert(q0 >= 1.0 && q0 <= 200.0)
+	t.Assert(q50 >= q0 && q50 <= q100)
+	t.Assert(q100 >= q50 && q100 <= 200.0)
+	let render1 = s.Render()
+	let render2 = s.Render()
+	t.Equal(render1, render2)
+	t.Assert(render1.Contains("rng_reservoir_summary_count 200\n"))
+	t.Assert(render1.Contains("rng_reservoir_summary_sum 20100\n"))
 }
 
 @Test
