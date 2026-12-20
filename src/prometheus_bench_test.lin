@@ -1,0 +1,115 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchCounterLabeledInc(b: ^testing.Bench) {
+	let c = match Counter.New("bench_labeled_counter_total", "Bench labeled counter") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let lc = match c.WithLabels(["method": "GET", "route": "/items", "status": "200"]) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	b.Iter(() => {
+		var i = 0
+		for i < 100 {
+			lc.Inc()
+			i += 1
+		}
+		b.Keep(lc.Get() as I64)
+	})
+}
+
+@Bench
+fun BenchCounterAddWith(b: ^testing.Bench) {
+	let c = match Counter.New("bench_raw_counter_total", "Bench raw counter") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	b.Iter(() => {
+		var i = 0
+		for i < 100 {
+			_ = c.IncWith(["method": "GET", "route": "/items", "status": "200"])
+			i += 1
+		}
+		b.Keep(c.GetWith(["method": "GET", "route": "/items", "status": "200"]) as I64)
+	})
+}
+
+@Bench
+fun BenchCounterAddWithSet(b: ^testing.Bench) {
+	let c = match Counter.New("bench_set_counter_total", "Bench set counter") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let ls = match LabelSet.New(["method": "GET", "route": "/items", "status": "200"]) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	b.Iter(() => {
+		var i = 0
+		for i < 100 {
+			_ = c.IncWithSet(ls)
+			i += 1
+		}
+		b.Keep(c.GetWithSet(ls) as I64)
+	})
+}
+
+@Bench
+fun BenchSummaryObserveAndRender(b: ^testing.Bench) {
+	let s = match Summary.NewWithMaxSamples("bench_summary_seconds", "Bench summary", [0.5, 0.9, 0.99], 256) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	b.Iter(() => {
+		s.Reset()
+		var i = 0
+		for i < 100 {
+			s.Observe((i * 37 % 1000) as F64 / 100.0)
+			i += 1
+		}
+		let rendered = s.Render()
+		b.Keep(s.SampleCount())
+		b.Keep(rendered.Len())
+	})
+}
+
+@Bench
+fun BenchRegistryRender(b: ^testing.Bench) {
+	let reg = match Registry.WithOptions("bench_app", ["env": "prod"]) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let c = match reg.Counter("requests_total", "Total requests") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let g = match reg.Gauge("in_flight_requests", "In-flight requests") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let h = match reg.Histogram("request_duration_seconds", "Request duration", [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let s = match reg.Summary("response_size_bytes", "Response size", [0.5, 0.9, 0.99]) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	var i = 0
+	for i < 16 {
+		let labels: Map[String, String] = ["route": "/api/v1/items/" + I64ToString(i), "status": "200"]
+		_ = c.AddWith(labels, (i + 1) as F64)
+		_ = g.SetWith(labels, i as F64)
+		_ = h.ObserveWith(labels, 0.0625)
+		_ = s.ObserveWith(labels, (i * 128 + 32) as F64)
+		i += 1
+	}
+	b.Iter(() => {
+		let out = reg.Render()
+		b.Keep(out.Len())
+	})
+}

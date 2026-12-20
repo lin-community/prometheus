@@ -19,6 +19,13 @@ fun IsErrUnit(res: Unit ! String) -> Bool {
 	}
 }
 
+fun IsErrLabelSet(res: LabelSet ! String) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+}
+
 @Test
 fun TestMetricAndLabelValidation(t: ^testing.Test) {
 	// Valid metric names: [a-zA-Z_:][a-zA-Z0-9_:]*
@@ -291,12 +298,14 @@ fun TestSummaryQuantilesAndQuantileCollision(t: ^testing.Test) {
 	t.Assert(badQ3)
 
 	let s = match Summary.New("rpc_duration_ms", "RPC latency in ms", [0.99, 0.5, 0.9, 0.5]) {
+
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
 			return
 		}
 	}
+
 	// Empty summary emits NaN quantiles, 0 sum, 0 count
 	let emptyExpected = "# HELP rpc_duration_ms RPC latency in ms\n" + "# TYPE rpc_duration_ms summary\n" + "rpc_duration_ms{quantile=\"0.5\"} NaN\n" + "rpc_duration_ms{quantile=\"0.9\"} NaN\n" + "rpc_duration_ms{quantile=\"0.99\"} NaN\n" + "rpc_duration_ms_sum 0\n" + "rpc_duration_ms_count 0\n"
 	t.Equal(s.Render(), emptyExpected)
@@ -337,21 +346,25 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	t.Equal(emptyReg.MetricCount(), 0)
 
 	let reg = match Registry.WithOptions("lin_app", ["service": "gateway", "env": "prod"]) {
+
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e)
 			return
 		}
 	}
+
 	t.Equal(reg.Namespace(), "lin_app")
 
 	let reqs = match reg.Counter("requests_total", "Total requests") {
+
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e)
 			return
 		}
 	}
+
 	// Re-fetching same Counter returns shared live handle
 	let reqsAgain = match reg.Counter("requests_total", "Total requests") {
 		.Ok(c) => c
@@ -384,12 +397,14 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	t.Assert(IsErrUnit(reqs.IncWith(["env": "staging"])))
 
 	let active = match reg.Gauge("active_conns", "Active connections") {
+
 		.Ok(g) => g
 		.Err(e) => {
 			t.Fail(e)
 			return
 		}
 	}
+
 	active.Set(7.0)
 
 	// Alphabetical family order: lin_app_active_conns then lin_app_requests_total
@@ -471,12 +486,14 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	}
 
 	let c = match Counter.New("jobs_processed_total", "Jobs processed") {
+
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e)
 			return
 		}
 	}
+
 	// Ensure injective series key prevents delimiter-injection collisions
 	t.Assert(!IsErrUnit(c.AddWith(["a": "1,b=\"2\""], 3.0)))
 	t.Assert(!IsErrUnit(c.AddWith(["a": "1", "b": "2"], 7.0)))
@@ -616,12 +633,14 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	t.Assert(diffBounds)
 
 	let s1 = match reg.Summary("op_summary", "Op summary", [0.0, 0.5, 1.0]) {
+
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e)
 			return
 		}
 	}
+
 	s1.Observe(10.0)
 	s1.Observe(20.0)
 	s1.Observe(30.0)
@@ -660,4 +679,351 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	t.Assert(parsedResp.body.Contains("op_summary{quantile=\"0\"} 10\n"))
 	t.Assert(parsedResp.body.Contains("op_summary{quantile=\"0.5\"} 20\n"))
 	t.Assert(parsedResp.body.Contains("op_summary{quantile=\"1\"} 30\n"))
+}
+
+@Test
+fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
+	// LabelSet.New validates label names once and rejects invalid names
+	t.Assert(IsErrLabelSet(LabelSet.New(["__reserved": "1"])))
+	t.Assert(IsErrLabelSet(LabelSet.New(["bad-key": "1"])))
+	let ls = match LabelSet.New(["method": "GET", "status": "200"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(ls.Len(), 2)
+	let labelsCopy = ls.Labels()
+	t.Equal(labelsCopy.GetOr("method", ""), "GET")
+	labelsCopy.Set("method", "POST")
+	t.Equal(ls.Labels().GetOr("method", ""), "GET")
+
+	// Counter AddWithSet / IncWithSet / GetWithSet / WithLabelSet
+	let c = match Counter.New("sets_requests_total", "Requests with LabelSet") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(c.IncWithSet(ls)))
+	t.Assert(!IsErrUnit(c.AddWithSet(ls, 2.5)))
+	t.Equal(c.GetWithSet(ls), 3.5)
+	t.Equal(c.Get(), 0.0)
+	t.Assert(IsErrUnit(c.AddWithSet(ls, -1.0)))
+	let lc = match c.WithLabelSet(ls) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	lc.Inc()
+	t.Assert(!IsErrUnit(lc.Add(0.5)))
+	t.Equal(lc.Get(), 5.0)
+	t.Equal(c.GetWithSet(ls), 5.0)
+
+	// Gauge SetWithSet / IncWithSet / DecWithSet / AddWithSet / SubWithSet + handle
+	let g = match Gauge.New("sets_inflight", "In-flight gauge") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(g.SetWithSet(ls, 10.0)))
+	t.Assert(!IsErrUnit(g.IncWithSet(ls)))
+	t.Assert(!IsErrUnit(g.DecWithSet(ls)))
+	t.Assert(!IsErrUnit(g.AddWithSet(ls, 2.5)))
+	t.Assert(!IsErrUnit(g.SubWithSet(ls, 0.5)))
+	t.Equal(g.GetWithSet(ls), 12.0)
+	let lg = match g.WithLabelSet(ls) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	lg.Dec()
+	t.Equal(lg.Get(), 11.0)
+
+	// Histogram ObserveWithSet / CountWithSet / SumWithSet / WithLabelSet
+	let h = match Histogram.New("sets_latency_seconds", "Latency", [0.1, 0.5, 1.0]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(h.ObserveWithSet(ls, 0.05)))
+	t.Assert(!IsErrUnit(h.ObserveWithSet(ls, 0.75)))
+	t.Equal(h.CountWithSet(ls), 2)
+	t.Equal(FormatFloat(h.SumWithSet(ls)), "0.8")
+	let lh = match h.WithLabelSet(ls) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	lh.Observe(0.25)
+	t.Equal(lh.Count(), 3)
+	t.Equal(FormatFloat(lh.Sum()), "1.05")
+	let badLe = match LabelSet.New(["le": "1"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(IsErrUnit(h.ObserveWithSet(badLe, 0.1)))
+	let badLeHandle = h.WithLabelSet(badLe)
+	match badLeHandle {
+		.Ok(_) => t.Assert(false)
+		.Err(_) => {}
+	}
+
+	// Summary ObserveWithSet / CountWithSet / SumWithSet / QuantileWithSet / WithLabelSet
+	let s = match Summary.New("sets_rpc_seconds", "RPC latency", [0.5, 0.9]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(s.ObserveWithSet(ls, 1.0)))
+	t.Assert(!IsErrUnit(s.ObserveWithSet(ls, 3.0)))
+	t.Equal(s.CountWithSet(ls), 2)
+	t.Equal(s.SumWithSet(ls), 4.0)
+	t.Equal(s.QuantileWithSet(ls, 0.5), 1.0)
+	let lsum = match s.WithLabelSet(ls) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	lsum.Observe(5.0)
+	t.Equal(lsum.Count(), 3)
+	t.Equal(lsum.Quantile(0.9), 5.0)
+	let badQuantile = match LabelSet.New(["quantile": "0.5"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(IsErrUnit(s.ObserveWithSet(badQuantile, 1.0)))
+	match s.WithLabelSet(badQuantile) {
+		.Ok(_) => t.Assert(false)
+		.Err(_) => {}
+	}
+
+	// LabelSet must still respect constant label conflicts
+	let regConst = match Registry.WithConstLabels(["env": "prod"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cConst = match regConst.Counter("sets_const_counter_total", "Const") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let conflictSet = match LabelSet.New(["env": "staging"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(IsErrUnit(cConst.AddWithSet(conflictSet, 1.0)))
+	match cConst.WithLabelSet(conflictSet) {
+		.Ok(_) => t.Assert(false)
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
+	let badMax0 = match Summary.NewWithMaxSamples("bad_cap_summary", "Bad cap", [0.5], 0) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	let badMaxNeg = match Summary.NewWithMaxSamples("bad_cap_summary", "Bad cap", [0.5], -5) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badMax0)
+	t.Assert(badMaxNeg)
+
+	let defaultS = match Summary.New("default_cap_summary", "Default cap", [0.5]) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(defaultS.MaxSamples(), DEFAULT_SUMMARY_MAX_SAMPLES)
+
+	let s = match Summary.NewWithMaxSamples("capped_summary", "Capped", [0.0, 0.5, 1.0], 5) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(s.MaxSamples(), 5)
+	var i = 1
+	for i <= 100 {
+		s.Observe(i as F64)
+		i += 1
+	}
+	t.Equal(s.Count(), 100)
+	t.Equal(s.Sum(), 5050.0)
+	t.Equal(s.SampleCount(), 5)
+	let qMin = s.Quantile(0.0)
+	let qMax = s.Quantile(1.0)
+	t.Assert(qMin >= 1.0 && qMin <= 100.0)
+	t.Assert(qMax >= qMin && qMax <= 100.0)
+	let rendered = s.Render()
+	t.Assert(rendered.Contains("capped_summary_count 100\n"))
+	t.Assert(rendered.Contains("capped_summary_sum 5050\n"))
+
+	// Per-series cap is independent
+	let lsA = match LabelSet.New(["worker": "a"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var j = 0
+	for j < 30 {
+		t.Assert(!IsErrUnit(s.ObserveWithSet(lsA, (j + 100) as F64)))
+		j += 1
+	}
+	t.Equal(s.SampleCountWith(["worker": "a"]), 5)
+	t.Equal(s.CountWithSet(lsA), 30)
+	t.Equal(s.SampleCount(), 5)
+
+	// NaN observations count toward count/sum but are not retained as samples
+	let nanS = match Summary.NewWithMaxSamples("nan_summary", "NaN", [0.5], 4) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	nanS.Observe(NaN())
+	t.Equal(nanS.Count(), 1)
+	t.Equal(nanS.SampleCount(), 0)
+	t.Assert(IsNaN(nanS.Sum()))
+	t.Assert(IsNaN(nanS.Quantile(0.5)))
+	nanS.Observe(2.0)
+	t.Equal(nanS.SampleCount(), 1)
+	t.Equal(nanS.Quantile(0.5), 2.0)
+}
+
+@Test
+fun TestLargeDeterministicOrderingAndHeapSort(t: ^testing.Test) {
+	// Insert series in scrambled order and verify deterministic ascending render order
+	let c = match Counter.New("heap_counter_total", "Heap counter") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let g = match Gauge.New("heap_gauge", "Heap gauge") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let h = match Histogram.New("heap_hist_seconds", "Heap hist", [0.1, 1.0]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let s = match Summary.New("heap_summary_seconds", "Heap summary", [0.5, 0.9]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var i = 0
+	for i < 40 {
+		let idx = i * 17 % 40
+		let key = if idx < 10 { "0" + I64ToString(idx) } else { I64ToString(idx) }
+		let labels: Map[String, String] = ["k": key]
+		t.Assert(!IsErrUnit(c.AddWith(labels, (idx + 1) as F64)))
+		t.Assert(!IsErrUnit(g.SetWith(labels, idx as F64)))
+		t.Assert(!IsErrUnit(h.ObserveWith(labels, 0.05)))
+		t.Assert(!IsErrUnit(s.ObserveWith(labels, (idx + 1) as F64)))
+		i += 1
+	}
+	let cLines = c.Render()
+	var prevPos = -1
+	var v = 0
+	for v < 40 {
+		let key = if v < 10 { "0" + I64ToString(v) } else { I64ToString(v) }
+		let needle = "heap_counter_total{k=\"" + key + "\"} " + I64ToString((v + 1) as I64)
+		let pos = FindSubstr(cLines, needle)
+		t.Assert(pos > prevPos)
+		prevPos = pos
+		v += 1
+	}
+	let gLines = g.Render()
+	prevPos = -1
+	var gi = 0
+	for gi < 40 {
+		let key = if gi < 10 { "0" + I64ToString(gi) } else { I64ToString(gi) }
+		let needle = "heap_gauge{k=\"" + key + "\"} " + I64ToString(gi)
+		let pos = FindSubstr(gLines, needle)
+		t.Assert(pos > prevPos)
+		prevPos = pos
+		gi += 1
+	}
+	let hLines = h.Render()
+	let left = FindSubstr(hLines, "heap_hist_seconds_sum{k=\"00\"} 0.05")
+	let right = FindSubstr(hLines, "heap_hist_seconds_sum{k=\"39\"} 0.05")
+	t.Assert(left >= 0 && right > left)
+	let sLines = s.Render()
+	let sLeft = FindSubstr(sLines, "heap_summary_seconds_sum{k=\"00\"}")
+	let sRight = FindSubstr(sLines, "heap_summary_seconds_sum{k=\"39\"}")
+	t.Assert(sLeft >= 0 && sRight > sLeft)
+}
+
+fun FindSubstr(hay: String, needle: String) -> I64 {
+	if needle.Len() == 0 { return 0 }
+	if hay.Len() < needle.Len() { return -1 }
+	var i = 0
+	for i + needle.Len() <= hay.Len() {
+		var j = 0
+		var ok = true
+		for j < needle.Len() {
+			if hay.ByteAt(i + j) != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return i }
+		i += 1
+	}
+	-1
 }
