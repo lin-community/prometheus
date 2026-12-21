@@ -266,7 +266,7 @@ pub fun LinearBuckets(start: F64, width: F64, count: I64) -> List[F64] ! String 
 	if IsNaN(start) || IsInf(start) || IsNaN(width) || IsInf(width) || width <= 0.0 {
 		return .Err("prometheus: LinearBuckets requires finite start and positive width")
 	}
-	let out: List[F64] = []
+	let out = List[F64].WithCapacity(count)
 	var i = 0
 	for i < count {
 		out.Push(start + i as F64 * width)
@@ -286,7 +286,7 @@ pub fun ExponentialBuckets(start: F64, factor: F64, count: I64) -> List[F64] ! S
 	if IsNaN(factor) || IsInf(factor) || factor <= 1.0 {
 		return .Err("prometheus: ExponentialBuckets factor must be finite and > 1")
 	}
-	let out: List[F64] = []
+	let out = List[F64].WithCapacity(count)
 	var cur = start
 	var i = 0
 	for i < count {
@@ -402,7 +402,7 @@ fun CloneMap(src: Map[String, String]) -> Map[String, String] {
 }
 
 fun CloneF64List(src: List[F64]) -> List[F64] {
-	let dst: List[F64] = []
+	let dst = List[F64].WithCapacity(src.Len())
 	for x in src {
 		dst.Push(x)
 	}
@@ -431,19 +431,45 @@ fun ValidateLabelsForKind(labels: Map[String, String], kind: I64, constLabels: M
 	ValidateLabelSetForKind(labels, kind, constLabels)
 }
 
-fun CanonicalLabelPairs(labels: Map[String, String]) -> List[LabelPair] {
-	let pairs: List[LabelPair] = []
-	if labels.Len() == 0 { return pairs }
-	var keys = labels.Keys()
-	SortStrings(var keys)
-	var i = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		let rawVal = labels.GetOr(k, "")
-		let normKey = if k == "" { "" } else { k }
-		pairs.Push(LabelPair{ key: normKey; value: rawVal })
-		i += 1
+fun SiftDownLabelPairsByKey(var items: List[LabelPair], rootIn: I64, end: I64) {
+	var root = rootIn
+	for root * 2 + 1 <= end {
+		let child = root * 2 + 1
+		var swapIdx = root
+		if CompareStrings(items[swapIdx].key, items[child].key) < 0 {
+			swapIdx = child
+		}
+		if child + 1 <= end && CompareStrings(items[swapIdx].key, items[child + 1].key) < 0 {
+			swapIdx = child + 1
+		}
+		if swapIdx == root { break }
+		items.Swap(root, swapIdx)
+		root = swapIdx
 	}
+}
+
+fun SortLabelPairsByKey(var items: List[LabelPair]) {
+	let n = items.Len()
+	if n <= 1 { return }
+	var start = (n - 2) / 2
+	for start >= 0 {
+		SiftDownLabelPairsByKey(var items, start, n - 1)
+		start -= 1
+	}
+	var end = n - 1
+	for end > 0 {
+		items.Swap(end, 0)
+		end -= 1
+		SiftDownLabelPairsByKey(var items, 0, end)
+	}
+}
+
+fun CanonicalLabelPairs(labels: Map[String, String]) -> List[LabelPair] {
+	var pairs = List[LabelPair].WithCapacity(labels.Len())
+	for k, v in labels {
+		pairs.Push(LabelPair{ key: k; value: v })
+	}
+	SortLabelPairsByKey(var pairs)
 	pairs
 }
 
@@ -487,45 +513,89 @@ def LabelSet {
 	}
 }
 
-fun ConstLabelPairsForRender(constLabels: Map[String, String], extraConstLabels: Map[String, String]) -> List[LabelPair] {
-	if extraConstLabels.Len() == 0 { return CanonicalLabelPairs(constLabels) }
-	let merged = CloneMap(constLabels)
-	for k, v in extraConstLabels {
-		merged.Set(k, v)
-	}
-	CanonicalLabelPairs(merged)
+struct MergeCursor {
+	ci: I64
+	vi: I64
 }
 
-fun MergeSortedLabelPairs(constPairs: List[LabelPair], varPairs: List[LabelPair]) -> List[LabelPair] {
-	if constPairs.Len() == 0 { return varPairs }
-	if varPairs.Len() == 0 { return constPairs }
-	let merged: List[LabelPair] = []
-	var ci = 0
-	var vi = 0
-	for ci < constPairs.Len() && vi < varPairs.Len() {
-		let cmp = CompareStrings(constPairs[ci].key, varPairs[vi].key)
-		if cmp < 0 {
-			merged.Push(constPairs[ci])
-			ci += 1
-		} else if cmp > 0 {
-			merged.Push(varPairs[vi])
-			vi += 1
-		} else {
-			// Variable label wins if ever equal (disjointness is enforced on insertion).
-			merged.Push(varPairs[vi])
-			ci += 1
-			vi += 1
+fun NextMergedLabelPair(constPairs: List[LabelPair], varPairs: List[LabelPair], var cur: MergeCursor) -> LabelPair {
+	let cl = constPairs.Len()
+	let vl = varPairs.Len()
+	if cur.ci >= cl {
+		let p = varPairs[cur.vi]
+		cur.vi += 1
+		return p
+	}
+	if cur.vi >= vl {
+		let p = constPairs[cur.ci]
+		cur.ci += 1
+		return p
+	}
+	let cp = constPairs[cur.ci]
+	let vp = varPairs[cur.vi]
+	let cmp = CompareStrings(cp.key, vp.key)
+	if cmp < 0 {
+		cur.ci += 1
+		return cp
+	}
+	if cmp > 0 {
+		cur.vi += 1
+		return vp
+	}
+	// Variable label wins if ever equal (disjointness is enforced on insertion).
+	cur.ci += 1
+	cur.vi += 1
+	vp
+}
+
+fun AppendEscapedLabelValue(sb: StringBuilder, v: String) {
+	let n = v.Len()
+	var runStart = 0
+	var i = 0
+	for i < n {
+		let b = v.ByteAt(i)
+		if b == b'\\' || b == b'"' || b == b'\n' {
+			if i > runStart {
+				sb.Append(v.Slice(runStart, i))
+			}
+			if b == b'\\' {
+				sb.Append("\\\\")
+			} else if b == b'"' {
+				sb.Append("\\\"")
+			} else {
+				sb.Append("\\n")
+			}
+			runStart = i + 1
 		}
+		i += 1
 	}
-	for ci < constPairs.Len() {
-		merged.Push(constPairs[ci])
-		ci += 1
+	if runStart < n {
+		sb.Append(v.Slice(runStart, n))
 	}
-	for vi < varPairs.Len() {
-		merged.Push(varPairs[vi])
-		vi += 1
+}
+
+fun AppendEscapedHelp(sb: StringBuilder, v: String) {
+	let n = v.Len()
+	var runStart = 0
+	var i = 0
+	for i < n {
+		let b = v.ByteAt(i)
+		if b == b'\\' || b == b'\n' {
+			if i > runStart {
+				sb.Append(v.Slice(runStart, i))
+			}
+			if b == b'\\' {
+				sb.Append("\\\\")
+			} else {
+				sb.Append("\\n")
+			}
+			runStart = i + 1
+		}
+		i += 1
 	}
-	merged
+	if runStart < n {
+		sb.Append(v.Slice(runStart, n))
+	}
 }
 
 fun CompareLabelPairs(a: List[LabelPair], b: List[LabelPair]) -> I64 {
@@ -543,20 +613,67 @@ fun CompareLabelPairs(a: List[LabelPair], b: List[LabelPair]) -> I64 {
 	0
 }
 
+fun CompareMergedLabelPairs(constPairs: List[LabelPair], a: List[LabelPair], b: List[LabelPair]) -> I64 {
+	if constPairs.Len() == 0 { return CompareLabelPairs(a, b) }
+	let cl = constPairs.Len()
+	let al = a.Len()
+	let bl = b.Len()
+	var ca = MergeCursor{ ci: 0; vi: 0 }
+	var cb = MergeCursor{ ci: 0; vi: 0 }
+	for true {
+		let aHas = ca.ci < cl || ca.vi < al
+		let bHas = cb.ci < cl || cb.vi < bl
+		if !aHas && !bHas { return 0 }
+		if !aHas { return -1 }
+		if !bHas { return 1 }
+		let pa = NextMergedLabelPair(constPairs, a, var ca)
+		let pb = NextMergedLabelPair(constPairs, b, var cb)
+		let kc = CompareStrings(pa.key, pb.key)
+		if kc != 0 { return kc }
+		let vc = CompareStrings(pa.value, pb.value)
+		if vc != 0 { return vc }
+	}
+	0
+}
+
+fun AppendLabelPairBody(sb: StringBuilder, p: LabelPair) {
+	sb.Append(p.key)
+	sb.Append("=\"")
+	AppendEscapedLabelValue(sb, p.value)
+	sb.AppendByte(b'"')
+}
+
+fun AppendMergedLabelPairsBody(sb: StringBuilder, constPairs: List[LabelPair], varPairs: List[LabelPair]) {
+	if constPairs.Len() == 0 {
+		var i = 0
+		for i < varPairs.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendLabelPairBody(sb, varPairs[i])
+			i += 1
+		}
+		return
+	}
+	let cl = constPairs.Len()
+	let vl = varPairs.Len()
+	var cur = MergeCursor{ ci: 0; vi: 0 }
+	var first = true
+	for true {
+		if cur.ci >= cl && cur.vi >= vl { break }
+		let p = NextMergedLabelPair(constPairs, varPairs, var cur)
+		if !first {
+			sb.AppendByte(b',')
+		}
+		first = false
+		AppendLabelPairBody(sb, p)
+	}
+}
+
 fun FormatLabelPairsBody(pairs: List[LabelPair]) -> String {
 	if pairs.Len() == 0 { return "" }
 	let sb = StringBuilder.New()
-	var i = 0
-	for i < pairs.Len() {
-		if i > 0 {
-			sb.AppendByte(b',')
-		}
-		sb.Append(pairs[i].key)
-		sb.Append("=\"")
-		sb.Append(EscapeLabelValue(pairs[i].value))
-		sb.AppendByte(b'"')
-		i += 1
-	}
+	AppendMergedLabelPairsBody(sb, pairs, [])
 	sb.Build()
 }
 
@@ -565,7 +682,7 @@ fun AppendMetricHeader(sb: StringBuilder, name: String, help: String, typeName: 
 		sb.Append("# HELP ")
 		sb.Append(name)
 		sb.AppendByte(b' ')
-		sb.Append(EscapeHelp(help))
+		AppendEscapedHelp(sb, help)
 		sb.AppendByte(b'\n')
 	}
 	sb.Append("# TYPE ")
@@ -575,67 +692,63 @@ fun AppendMetricHeader(sb: StringBuilder, name: String, help: String, typeName: 
 	sb.AppendByte(b'\n')
 }
 
-fun AppendSampleNameAndOpen(sb: StringBuilder, metricName: String, baseLabels: String, extraKey: String) {
+fun AppendSampleNamePlain(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair]) {
 	sb.Append(metricName)
-	if baseLabels.Len() > 0 || extraKey.Len() > 0 {
+	if suffix.Len() > 0 {
+		sb.Append(suffix)
+	}
+	if constPairs.Len() > 0 || varPairs.Len() > 0 {
 		sb.AppendByte(b'{')
-		if baseLabels.Len() > 0 {
-			sb.Append(baseLabels)
-			if extraKey.Len() > 0 {
-				sb.AppendByte(b',')
-			}
-		}
-		if extraKey.Len() > 0 {
-			sb.Append(extraKey)
-			sb.Append("=\"")
-		}
-	}
-}
-
-fun AppendSamplePrefixString(sb: StringBuilder, metricName: String, baseLabels: String, extraKey: String, extraVal: String) {
-	AppendSampleNameAndOpen(sb, metricName, baseLabels, extraKey)
-	if baseLabels.Len() > 0 || extraKey.Len() > 0 {
-		if extraKey.Len() > 0 {
-			sb.Append(EscapeLabelValue(extraVal))
-			sb.AppendByte(b'"')
-		}
+		AppendMergedLabelPairsBody(sb, constPairs, varPairs)
 		sb.AppendByte(b'}')
 	}
 	sb.AppendByte(b' ')
 }
 
-fun AppendSamplePrefixF64(sb: StringBuilder, metricName: String, baseLabels: String, extraKey: String, extraVal: F64) {
-	AppendSampleNameAndOpen(sb, metricName, baseLabels, extraKey)
-	if baseLabels.Len() > 0 || extraKey.Len() > 0 {
-		if extraKey.Len() > 0 {
-			AppendFormatFloat(sb, extraVal)
-			sb.AppendByte(b'"')
-		}
-		sb.AppendByte(b'}')
+fun AppendSampleNameExtraF64(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair], extraKey: String, extraVal: F64) {
+	sb.Append(metricName)
+	if suffix.Len() > 0 {
+		sb.Append(suffix)
 	}
+	sb.AppendByte(b'{')
+	if constPairs.Len() > 0 || varPairs.Len() > 0 {
+		AppendMergedLabelPairsBody(sb, constPairs, varPairs)
+		sb.AppendByte(b',')
+	}
+	sb.Append(extraKey)
+	sb.Append("=\"")
+	AppendFormatFloat(sb, extraVal)
+	sb.AppendByte(b'"')
+	sb.AppendByte(b'}')
 	sb.AppendByte(b' ')
 }
 
-fun AppendSampleLineF64(sb: StringBuilder, metricName: String, baseLabels: String, extraKey: String, extraVal: String, sampleVal: F64) {
-	AppendSamplePrefixString(sb, metricName, baseLabels, extraKey, extraVal)
+fun AppendSampleLineF64(sb: StringBuilder, metricName: String, constPairs: List[LabelPair], varPairs: List[LabelPair], sampleVal: F64) {
+	AppendSampleNamePlain(sb, metricName, "", constPairs, varPairs)
 	AppendFormatFloat(sb, sampleVal)
 	sb.AppendByte(b'\n')
 }
 
-fun AppendSampleLineI64(sb: StringBuilder, metricName: String, baseLabels: String, extraKey: String, extraVal: String, sampleVal: I64) {
-	AppendSamplePrefixString(sb, metricName, baseLabels, extraKey, extraVal)
+fun AppendSampleLinePlainF64(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair], sampleVal: F64) {
+	AppendSampleNamePlain(sb, metricName, suffix, constPairs, varPairs)
+	AppendFormatFloat(sb, sampleVal)
+	sb.AppendByte(b'\n')
+}
+
+fun AppendSampleLinePlainI64(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair], sampleVal: I64) {
+	AppendSampleNamePlain(sb, metricName, suffix, constPairs, varPairs)
 	sb.AppendI64(sampleVal)
 	sb.AppendByte(b'\n')
 }
 
-fun AppendSampleLineLeI64(sb: StringBuilder, metricName: String, baseLabels: String, boundVal: F64, sampleVal: I64) {
-	AppendSamplePrefixF64(sb, metricName, baseLabels, "le", boundVal)
+fun AppendSampleLineLeI64(sb: StringBuilder, metricName: String, constPairs: List[LabelPair], varPairs: List[LabelPair], boundVal: F64, sampleVal: I64) {
+	AppendSampleNameExtraF64(sb, metricName, "_bucket", constPairs, varPairs, "le", boundVal)
 	sb.AppendI64(sampleVal)
 	sb.AppendByte(b'\n')
 }
 
-fun AppendSampleLineQuantileF64(sb: StringBuilder, metricName: String, baseLabels: String, quantile: F64, sampleVal: F64) {
-	AppendSamplePrefixF64(sb, metricName, baseLabels, "quantile", quantile)
+fun AppendSampleLineQuantileF64(sb: StringBuilder, metricName: String, constPairs: List[LabelPair], varPairs: List[LabelPair], quantile: F64, sampleVal: F64) {
+	AppendSampleNameExtraF64(sb, metricName, "", constPairs, varPairs, "quantile", quantile)
 	AppendFormatFloat(sb, sampleVal)
 	sb.AppendByte(b'\n')
 }
@@ -674,7 +787,7 @@ fun FindConstLabelConflict(extraConst: Map[String, String], seriesPairs: List[Li
 
 /// Collects `pairs` from every series in `series` using `getPairs`.
 fun CollectSeriesLabelPairs[T](series: List[T], getPairs: (T) -> List[LabelPair]) -> List[List[LabelPair]] {
-	let out: List[List[LabelPair]] = []
+	let out = List[List[LabelPair]].WithCapacity(series.Len())
 	var i = 0
 	for i < series.Len() {
 		out.Push(getPairs(series[i]))
@@ -729,7 +842,7 @@ struct CounterSeries {
 }
 
 struct CounterRenderRow {
-	merged: List[LabelPair]
+	pairs: List[LabelPair]
 	val: F64
 }
 
@@ -737,6 +850,7 @@ struct CounterInner {
 	name: String
 	help: String
 	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[CounterSeries]
 }
@@ -768,15 +882,15 @@ fun CounterAddSeriesLocked(var st: CounterInner, seriesKey: String, pairs: List[
 	st.series = list
 }
 
-fun SiftDownCounterRows(var rows: List[CounterRenderRow], rootIn: I64, end: I64) {
+fun SiftDownCounterRows(var rows: List[CounterRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
 	var root = rootIn
 	for root * 2 + 1 <= end {
 		let child = root * 2 + 1
 		var swapIdx = root
-		if CompareLabelPairs(rows[swapIdx].merged, rows[child].merged) < 0 {
+		if CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child].pairs) < 0 {
 			swapIdx = child
 		}
-		if child + 1 <= end && CompareLabelPairs(rows[swapIdx].merged, rows[child + 1].merged) < 0 {
+		if child + 1 <= end && CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child + 1].pairs) < 0 {
 			swapIdx = child + 1
 		}
 		if swapIdx == root { break }
@@ -785,50 +899,47 @@ fun SiftDownCounterRows(var rows: List[CounterRenderRow], rootIn: I64, end: I64)
 	}
 }
 
-fun SortCounterRows(var rows: List[CounterRenderRow]) {
+fun SortCounterRows(var rows: List[CounterRenderRow], constPairs: List[LabelPair]) {
 	let n = rows.Len()
 	if n <= 1 { return }
 	var start = (n - 2) / 2
 	for start >= 0 {
-		SiftDownCounterRows(var rows, start, n - 1)
+		SiftDownCounterRows(var rows, start, n - 1, constPairs)
 		start -= 1
 	}
 	var end = n - 1
 	for end > 0 {
 		rows.Swap(end, 0)
 		end -= 1
-		SiftDownCounterRows(var rows, 0, end)
+		SiftDownCounterRows(var rows, 0, end, constPairs)
 	}
 }
 
-fun RenderCounterToBuilder(counter: Counter, extraConstLabels: Map[String, String], sb: StringBuilder) {
-	let cell = box StrSlot{ val: "" }
+fun RenderCounterToBuilder(counter: Counter, sb: StringBuilder) {
 	counter.mu.With((st) => {
-		let localSb = StringBuilder.New()
-		AppendMetricHeader(localSb, st.name, st.help, "counter")
-		let constPairs = ConstLabelPairsForRender(st.constLabels, extraConstLabels)
-		var rows: List[CounterRenderRow] = []
+		var out = sb
+		AppendMetricHeader(out, st.name, st.help, "counter")
+		let constPairs = st.constPairs
 		if st.series.Len() == 0 {
-			rows.Push(CounterRenderRow{ merged: constPairs; val: 0.0 })
+			let emptyPairs: List[LabelPair] = []
+			AppendSampleLineF64(out, st.name, constPairs, emptyPairs, 0.0)
 		} else {
+			var rows = List[CounterRenderRow].WithCapacity(st.series.Len())
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
-				rows.Push(CounterRenderRow{ merged: MergeSortedLabelPairs(constPairs, s.pairs); val: s.val })
+				rows.Push(CounterRenderRow{ pairs: s.pairs; val: s.val })
 				i += 1
 			}
-			SortCounterRows(var rows)
+			SortCounterRows(var rows, constPairs)
+			var r = 0
+			for r < rows.Len() {
+				let row = rows[r]
+				AppendSampleLineF64(out, st.name, constPairs, row.pairs, row.val)
+				r += 1
+			}
 		}
-		var r = 0
-		for r < rows.Len() {
-			let row = rows[r]
-			let baseLabels = FormatLabelPairsBody(row.merged)
-			AppendSampleLineF64(localSb, st.name, baseLabels, "", "", row.val)
-			r += 1
-		}
-		cell.val = localSb.Build()
 	})
-	sb.Append(cell.val)
 }
 
 def Counter {
@@ -840,6 +951,7 @@ def Counter {
 				name: name
 				help: help
 				constLabels: [:]
+				constPairs: []
 				indexByKey: [:]
 				series: []
 			})
@@ -848,11 +960,13 @@ def Counter {
 
 	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Counter ! String {
 		_ = try ValidateMetricName(name)
+		let cloned = CloneMap(constLabels)
 		.Ok(Counter{
 			mu: Mutex[CounterInner].New(CounterInner{
 				name: name
 				help: help
-				constLabels: CloneMap(constLabels)
+				constLabels: cloned
+				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
 			})
@@ -1059,6 +1173,7 @@ def Counter {
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
 		AttachConstLabelsShared[CounterInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
+			st.constPairs = CanonicalLabelPairs(merged)
 		}, "", "")
 	}
 
@@ -1066,8 +1181,7 @@ def Counter {
 
 	pub fun Render(self) -> String {
 		let sb = StringBuilder.New()
-		let emptyConst: Map[String, String] = [:]
-		RenderCounterToBuilder(self, emptyConst, sb)
+		RenderCounterToBuilder(self, sb)
 		sb.Build()
 	}
 }
@@ -1122,6 +1236,7 @@ struct GaugeInner {
 	name: String
 	help: String
 	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[GaugeSeries]
 }
@@ -1154,34 +1269,31 @@ fun GaugeUpdateSeriesLocked(var st: GaugeInner, seriesKey: String, pairs: List[L
 	st.series = list
 }
 
-fun RenderGaugeToBuilder(gauge: Gauge, extraConstLabels: Map[String, String], sb: StringBuilder) {
-	let cell = box StrSlot{ val: "" }
+fun RenderGaugeToBuilder(gauge: Gauge, sb: StringBuilder) {
 	gauge.mu.With((st) => {
-		let localSb = StringBuilder.New()
-		AppendMetricHeader(localSb, st.name, st.help, "gauge")
-		let constPairs = ConstLabelPairsForRender(st.constLabels, extraConstLabels)
-		var rows: List[CounterRenderRow] = []
+		var out = sb
+		AppendMetricHeader(out, st.name, st.help, "gauge")
+		let constPairs = st.constPairs
 		if st.series.Len() == 0 {
-			rows.Push(CounterRenderRow{ merged: constPairs; val: 0.0 })
+			let emptyPairs: List[LabelPair] = []
+			AppendSampleLineF64(out, st.name, constPairs, emptyPairs, 0.0)
 		} else {
+			var rows = List[CounterRenderRow].WithCapacity(st.series.Len())
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
-				rows.Push(CounterRenderRow{ merged: MergeSortedLabelPairs(constPairs, s.pairs); val: s.val })
+				rows.Push(CounterRenderRow{ pairs: s.pairs; val: s.val })
 				i += 1
 			}
-			SortCounterRows(var rows)
+			SortCounterRows(var rows, constPairs)
+			var r = 0
+			for r < rows.Len() {
+				let row = rows[r]
+				AppendSampleLineF64(out, st.name, constPairs, row.pairs, row.val)
+				r += 1
+			}
 		}
-		var r = 0
-		for r < rows.Len() {
-			let row = rows[r]
-			let baseLabels = FormatLabelPairsBody(row.merged)
-			AppendSampleLineF64(localSb, st.name, baseLabels, "", "", row.val)
-			r += 1
-		}
-		cell.val = localSb.Build()
 	})
-	sb.Append(cell.val)
 }
 
 def Gauge {
@@ -1193,6 +1305,7 @@ def Gauge {
 				name: name
 				help: help
 				constLabels: [:]
+				constPairs: []
 				indexByKey: [:]
 				series: []
 			})
@@ -1201,11 +1314,13 @@ def Gauge {
 
 	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Gauge ! String {
 		_ = try ValidateMetricName(name)
+		let cloned = CloneMap(constLabels)
 		.Ok(Gauge{
 			mu: Mutex[GaugeInner].New(GaugeInner{
 				name: name
 				help: help
-				constLabels: CloneMap(constLabels)
+				constLabels: cloned
+				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
 			})
@@ -1464,6 +1579,7 @@ def Gauge {
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
 		AttachConstLabelsShared[GaugeInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
+			st.constPairs = CanonicalLabelPairs(merged)
 		}, "", "")
 	}
 
@@ -1471,8 +1587,7 @@ def Gauge {
 
 	pub fun Render(self) -> String {
 		let sb = StringBuilder.New()
-		let emptyConst: Map[String, String] = [:]
-		RenderGaugeToBuilder(self, emptyConst, sb)
+		RenderGaugeToBuilder(self, sb)
 		sb.Build()
 	}
 }
@@ -1540,7 +1655,7 @@ struct HistogramSeries {
 }
 
 struct HistogramRenderRow {
-	merged: List[LabelPair]
+	pairs: List[LabelPair]
 	bucketCounts: List[I64]
 	sum: F64
 	count: I64
@@ -1551,6 +1666,7 @@ struct HistogramInner {
 	help: String
 	bounds: List[F64]
 	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[HistogramSeries]
 }
@@ -1568,7 +1684,7 @@ pub struct LabeledHistogram {
 }
 
 fun NormalizeHistogramBounds(rawBounds: List[F64]) -> List[F64] ! String {
-	var finite: List[F64] = []
+	var finite = List[F64].WithCapacity(rawBounds.Len())
 	var i = 0
 	for i < rawBounds.Len() {
 		let b = rawBounds[i]
@@ -1583,7 +1699,7 @@ fun NormalizeHistogramBounds(rawBounds: List[F64]) -> List[F64] ! String {
 		i += 1
 	}
 	SortF64List(var finite)
-	let dedup: List[F64] = []
+	let dedup = List[F64].WithCapacity(finite.Len())
 	var j = 0
 	for j < finite.Len() {
 		if j == 0 || finite[j] != finite[j - 1] {
@@ -1595,7 +1711,7 @@ fun NormalizeHistogramBounds(rawBounds: List[F64]) -> List[F64] ! String {
 }
 
 fun ZeroI64List(n: I64) -> List[I64] {
-	let out: List[I64] = []
+	let out = List[I64].WithCapacity(n)
 	var i = 0
 	for i < n {
 		out.Push(0)
@@ -1644,15 +1760,15 @@ fun HistogramEnsureOrObserveLocked(var st: HistogramInner, seriesKey: String, pa
 	st.series = list
 }
 
-fun SiftDownHistogramRows(var rows: List[HistogramRenderRow], rootIn: I64, end: I64) {
+fun SiftDownHistogramRows(var rows: List[HistogramRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
 	var root = rootIn
 	for root * 2 + 1 <= end {
 		let child = root * 2 + 1
 		var swapIdx = root
-		if CompareLabelPairs(rows[swapIdx].merged, rows[child].merged) < 0 {
+		if CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child].pairs) < 0 {
 			swapIdx = child
 		}
-		if child + 1 <= end && CompareLabelPairs(rows[swapIdx].merged, rows[child + 1].merged) < 0 {
+		if child + 1 <= end && CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child + 1].pairs) < 0 {
 			swapIdx = child + 1
 		}
 		if swapIdx == root { break }
@@ -1661,71 +1777,67 @@ fun SiftDownHistogramRows(var rows: List[HistogramRenderRow], rootIn: I64, end: 
 	}
 }
 
-fun SortHistogramRows(var rows: List[HistogramRenderRow]) {
+fun SortHistogramRows(var rows: List[HistogramRenderRow], constPairs: List[LabelPair]) {
 	let n = rows.Len()
 	if n <= 1 { return }
 	var start = (n - 2) / 2
 	for start >= 0 {
-		SiftDownHistogramRows(var rows, start, n - 1)
+		SiftDownHistogramRows(var rows, start, n - 1, constPairs)
 		start -= 1
 	}
 	var end = n - 1
 	for end > 0 {
 		rows.Swap(end, 0)
 		end -= 1
-		SiftDownHistogramRows(var rows, 0, end)
+		SiftDownHistogramRows(var rows, 0, end, constPairs)
 	}
 }
 
-fun RenderHistogramToBuilder(histogram: Histogram, extraConstLabels: Map[String, String], sb: StringBuilder) {
-	let cell = box StrSlot{ val: "" }
+fun RenderHistogramToBuilder(histogram: Histogram, sb: StringBuilder) {
 	histogram.mu.With((st) => {
-		let localSb = StringBuilder.New()
-		AppendMetricHeader(localSb, st.name, st.help, "histogram")
-		let constPairs = ConstLabelPairsForRender(st.constLabels, extraConstLabels)
+		var out = sb
+		AppendMetricHeader(out, st.name, st.help, "histogram")
+		let constPairs = st.constPairs
 		let bLen = st.bounds.Len()
-		var rows: List[HistogramRenderRow] = []
 		if st.series.Len() == 0 {
-			rows.Push(HistogramRenderRow{
-				merged: constPairs
-				bucketCounts: ZeroI64List(bLen)
-				sum: 0.0
-				count: 0
-			})
+			let emptyPairs: List[LabelPair] = []
+			var bi = 0
+			for bi < bLen {
+				AppendSampleLineLeI64(out, st.name, constPairs, emptyPairs, st.bounds[bi], 0)
+				bi += 1
+			}
+			AppendSampleLineLeI64(out, st.name, constPairs, emptyPairs, PosInf(), 0)
+			AppendSampleLinePlainF64(out, st.name, "_sum", constPairs, emptyPairs, 0.0)
+			AppendSampleLinePlainI64(out, st.name, "_count", constPairs, emptyPairs, 0)
 		} else {
+			var rows = List[HistogramRenderRow].WithCapacity(st.series.Len())
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
 				rows.Push(HistogramRenderRow{
-					merged: MergeSortedLabelPairs(constPairs, s.pairs)
+					pairs: s.pairs
 					bucketCounts: s.bucketCounts
 					sum: s.sum
 					count: s.count
 				})
 				i += 1
 			}
-			SortHistogramRows(var rows)
-		}
-		let bucketName = st.name + "_bucket"
-		let sumName = st.name + "_sum"
-		let countName = st.name + "_count"
-		var r = 0
-		for r < rows.Len() {
-			let row = rows[r]
-			let baseLabels = FormatLabelPairsBody(row.merged)
-			var bi = 0
-			for bi < bLen {
-				AppendSampleLineLeI64(localSb, bucketName, baseLabels, st.bounds[bi], row.bucketCounts[bi])
-				bi += 1
+			SortHistogramRows(var rows, constPairs)
+			var r = 0
+			for r < rows.Len() {
+				let row = rows[r]
+				var bi = 0
+				for bi < bLen {
+					AppendSampleLineLeI64(out, st.name, constPairs, row.pairs, st.bounds[bi], row.bucketCounts[bi])
+					bi += 1
+				}
+				AppendSampleLineLeI64(out, st.name, constPairs, row.pairs, PosInf(), row.count)
+				AppendSampleLinePlainF64(out, st.name, "_sum", constPairs, row.pairs, row.sum)
+				AppendSampleLinePlainI64(out, st.name, "_count", constPairs, row.pairs, row.count)
+				r += 1
 			}
-			AppendSampleLineLeI64(localSb, bucketName, baseLabels, PosInf(), row.count)
-			AppendSampleLineF64(localSb, sumName, baseLabels, "", "", row.sum)
-			AppendSampleLineI64(localSb, countName, baseLabels, "", "", row.count)
-			r += 1
 		}
-		cell.val = localSb.Build()
 	})
-	sb.Append(cell.val)
 }
 
 def Histogram {
@@ -1747,12 +1859,14 @@ def Histogram {
 			return .Err("prometheus: constant label \"le\" is reserved for histogram buckets")
 		}
 		let bounds = try NormalizeHistogramBounds(buckets)
+		let cloned = CloneMap(constLabels)
 		.Ok(Histogram{
 			mu: Mutex[HistogramInner].New(HistogramInner{
 				name: name
 				help: help
 				bounds: bounds
-				constLabels: CloneMap(constLabels)
+				constLabels: cloned
+				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
 			})
@@ -1974,6 +2088,7 @@ def Histogram {
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
 		AttachConstLabelsShared[HistogramInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
+			st.constPairs = CanonicalLabelPairs(merged)
 		}, "le", RESERVED_LE_ERR)
 	}
 
@@ -1981,8 +2096,7 @@ def Histogram {
 
 	pub fun Render(self) -> String {
 		let sb = StringBuilder.New()
-		let emptyConst: Map[String, String] = [:]
-		RenderHistogramToBuilder(self, emptyConst, sb)
+		RenderHistogramToBuilder(self, sb)
 		sb.Build()
 	}
 }
@@ -2037,8 +2151,8 @@ struct SummarySeries {
 }
 
 struct SummaryRenderRow {
-	merged: List[LabelPair]
-	quantileVals: List[F64]
+	pairs: List[LabelPair]
+	sortedSamples: List[F64]
 	sum: F64
 	count: I64
 }
@@ -2048,6 +2162,7 @@ struct SummaryInner {
 	help: String
 	quantiles: List[F64]
 	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[SummarySeries]
 	maxSamples: I64
@@ -2067,7 +2182,7 @@ pub struct LabeledSummary {
 }
 
 fun NormalizeSummaryQuantiles(rawQuantiles: List[F64]) -> List[F64] ! String {
-	var valid: List[F64] = []
+	var valid = List[F64].WithCapacity(rawQuantiles.Len())
 	var i = 0
 	for i < rawQuantiles.Len() {
 		let q = rawQuantiles[i]
@@ -2079,7 +2194,7 @@ fun NormalizeSummaryQuantiles(rawQuantiles: List[F64]) -> List[F64] ! String {
 		i += 1
 	}
 	SortF64List(var valid)
-	let dedup: List[F64] = []
+	let dedup = List[F64].WithCapacity(valid.Len())
 	var j = 0
 	for j < valid.Len() {
 		if j == 0 || valid[j] != valid[j - 1] {
@@ -2137,7 +2252,7 @@ fun NextSummaryBound(state: I64, bound: I64) -> I64 {
 }
 
 fun ComputeSeriesQuantiles(sortedSamples: List[F64], quantiles: List[F64]) -> List[F64] {
-	let out: List[F64] = []
+	let out = List[F64].WithCapacity(quantiles.Len())
 	if quantiles.Len() == 0 { return out }
 	if sortedSamples.Len() == 0 {
 		var qi = 0
@@ -2208,15 +2323,15 @@ fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs:
 	st.series = list
 }
 
-fun SiftDownSummaryRows(var rows: List[SummaryRenderRow], rootIn: I64, end: I64) {
+fun SiftDownSummaryRows(var rows: List[SummaryRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
 	var root = rootIn
 	for root * 2 + 1 <= end {
 		let child = root * 2 + 1
 		var swapIdx = root
-		if CompareLabelPairs(rows[swapIdx].merged, rows[child].merged) < 0 {
+		if CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child].pairs) < 0 {
 			swapIdx = child
 		}
-		if child + 1 <= end && CompareLabelPairs(rows[swapIdx].merged, rows[child + 1].merged) < 0 {
+		if child + 1 <= end && CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child + 1].pairs) < 0 {
 			swapIdx = child + 1
 		}
 		if swapIdx == root { break }
@@ -2225,74 +2340,69 @@ fun SiftDownSummaryRows(var rows: List[SummaryRenderRow], rootIn: I64, end: I64)
 	}
 }
 
-fun SortSummaryRows(var rows: List[SummaryRenderRow]) {
+fun SortSummaryRows(var rows: List[SummaryRenderRow], constPairs: List[LabelPair]) {
 	let n = rows.Len()
 	if n <= 1 { return }
 	var start = (n - 2) / 2
 	for start >= 0 {
-		SiftDownSummaryRows(var rows, start, n - 1)
+		SiftDownSummaryRows(var rows, start, n - 1, constPairs)
 		start -= 1
 	}
 	var end = n - 1
 	for end > 0 {
 		rows.Swap(end, 0)
 		end -= 1
-		SiftDownSummaryRows(var rows, 0, end)
+		SiftDownSummaryRows(var rows, 0, end, constPairs)
 	}
 }
 
-fun RenderSummaryToBuilder(summary: Summary, extraConstLabels: Map[String, String], sb: StringBuilder) {
-	let cell = box StrSlot{ val: "" }
+fun RenderSummaryToBuilder(summary: Summary, sb: StringBuilder) {
 	summary.mu.With((st) => {
 		var cur = *st
-		let localSb = StringBuilder.New()
-		AppendMetricHeader(localSb, cur.name, cur.help, "summary")
-		let constPairs = ConstLabelPairsForRender(cur.constLabels, extraConstLabels)
+		var out = sb
+		AppendMetricHeader(out, cur.name, cur.help, "summary")
+		let constPairs = cur.constPairs
 		let qLen = cur.quantiles.Len()
-		var rows: List[SummaryRenderRow] = []
 		if cur.series.Len() == 0 {
-			let emptySamples: List[F64] = []
-			rows.Push(SummaryRenderRow{
-				merged: constPairs
-				quantileVals: ComputeSeriesQuantiles(emptySamples, cur.quantiles)
-				sum: 0.0
-				count: 0
-			})
+			let emptyPairs: List[LabelPair] = []
+			var qi = 0
+			for qi < qLen {
+				AppendSampleLineQuantileF64(out, cur.name, constPairs, emptyPairs, cur.quantiles[qi], NaN())
+				qi += 1
+			}
+			AppendSampleLinePlainF64(out, cur.name, "_sum", constPairs, emptyPairs, 0.0)
+			AppendSampleLinePlainI64(out, cur.name, "_count", constPairs, emptyPairs, 0)
 		} else {
+			var rows = List[SummaryRenderRow].WithCapacity(cur.series.Len())
 			var i = 0
 			for i < cur.series.Len() {
 				var s = cur.series[i]
 				let sorted = EnsureSummarySorted(var s)
 				cur.series.Set(i, s)
 				rows.Push(SummaryRenderRow{
-					merged: MergeSortedLabelPairs(constPairs, s.pairs)
-					quantileVals: ComputeSeriesQuantiles(sorted, cur.quantiles)
+					pairs: s.pairs
+					sortedSamples: sorted
 					sum: s.sum
 					count: s.count
 				})
 				i += 1
 			}
-			SortSummaryRows(var rows)
-		}
-		let sumName = cur.name + "_sum"
-		let countName = cur.name + "_count"
-		var r = 0
-		for r < rows.Len() {
-			let row = rows[r]
-			let baseLabels = FormatLabelPairsBody(row.merged)
-			var qi = 0
-			for qi < qLen {
-				AppendSampleLineQuantileF64(localSb, cur.name, baseLabels, cur.quantiles[qi], row.quantileVals[qi])
-				qi += 1
+			SortSummaryRows(var rows, constPairs)
+			var r = 0
+			for r < rows.Len() {
+				let row = rows[r]
+				var qi = 0
+				for qi < qLen {
+					AppendSampleLineQuantileF64(out, cur.name, constPairs, row.pairs, cur.quantiles[qi], ComputeSortedQuantile(row.sortedSamples, cur.quantiles[qi]))
+					qi += 1
+				}
+				AppendSampleLinePlainF64(out, cur.name, "_sum", constPairs, row.pairs, row.sum)
+				AppendSampleLinePlainI64(out, cur.name, "_count", constPairs, row.pairs, row.count)
+				r += 1
 			}
-			AppendSampleLineF64(localSb, sumName, baseLabels, "", "", row.sum)
-			AppendSampleLineI64(localSb, countName, baseLabels, "", "", row.count)
-			r += 1
 		}
 		*st = cur
-		cell.val = localSb.Build()
 	})
-	sb.Append(cell.val)
 }
 
 def Summary {
@@ -2327,12 +2437,14 @@ def Summary {
 			return .Err("prometheus: summary maxSamples must be positive")
 		}
 		let normQuantiles = try NormalizeSummaryQuantiles(quantiles)
+		let cloned = CloneMap(constLabels)
 		.Ok(Summary{
 			mu: Mutex[SummaryInner].New(SummaryInner{
 				name: name
 				help: help
 				quantiles: normQuantiles
-				constLabels: CloneMap(constLabels)
+				constLabels: cloned
+				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
 				maxSamples: maxSamples
@@ -2641,6 +2753,7 @@ def Summary {
 	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
 		AttachConstLabelsShared[SummaryInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
+			st.constPairs = CanonicalLabelPairs(merged)
 		}, "quantile", RESERVED_QUANTILE_ERR)
 	}
 
@@ -2648,8 +2761,7 @@ def Summary {
 
 	pub fun Render(self) -> String {
 		let sb = StringBuilder.New()
-		let emptyConst: Map[String, String] = [:]
-		RenderSummaryToBuilder(self, emptyConst, sb)
+		RenderSummaryToBuilder(self, sb)
 		sb.Build()
 	}
 }
@@ -3122,7 +3234,7 @@ def Registry {
 		self.mu.With((st) => {
 			var names = st.entries.Keys()
 			SortStrings(var names)
-			let ordered: List[MetricEntry] = []
+			let ordered = List[MetricEntry].WithCapacity(names.Len())
 			var i = 0
 			for i < names.Len() {
 				if let .Some(entry) = st.entries.Get(names[i]) {
@@ -3135,21 +3247,20 @@ def Registry {
 		let ordered = orderedCell.val
 		if ordered.Len() == 0 { return "" }
 		let sb = StringBuilder.New()
-		let extraConst: Map[String, String] = [:]
 		var i = 0
 		for i < ordered.Len() {
 			match ordered[i] {
 				.CounterEntry(c) => {
-					RenderCounterToBuilder(c, extraConst, sb)
+					RenderCounterToBuilder(c, sb)
 				}
 				.GaugeEntry(g) => {
-					RenderGaugeToBuilder(g, extraConst, sb)
+					RenderGaugeToBuilder(g, sb)
 				}
 				.HistogramEntry(h) => {
-					RenderHistogramToBuilder(h, extraConst, sb)
+					RenderHistogramToBuilder(h, sb)
 				}
 				.SummaryEntry(s) => {
-					RenderSummaryToBuilder(s, extraConst, sb)
+					RenderSummaryToBuilder(s, sb)
 				}
 			}
 			i += 1

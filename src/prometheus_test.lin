@@ -1154,6 +1154,7 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 		name: "attach_sentinel_total"
 		help: ""
 		constLabels: [:]
+		constPairs: []
 		indexByKey: [:]
 		series: []
 	})
@@ -1187,6 +1188,182 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 	t.Assert(!IsErrUnit(c2.AttachConstLabels(["region": "eu"])))
 	t.Assert(c2.Render().Contains("env=\"staging\",region=\"eu\""))
 	t.Assert(!IsErrUnit(c2.AttachConstLabels([:])))
+}
+
+fun LargeTestLabelValue(idx: I64) -> String {
+	if idx == 3 { return "q\"b\\c\n" }
+	if idx == 7 { return "" }
+	"val_" + I64ToString(idx)
+}
+
+fun LargeTestLabels(idx: I64) -> Map[String, String] {
+	let labels: Map[String, String] = ["k": LargeTestLabelValue(idx), "method": if idx % 2 == 0 { "GET" } else { "POST" }]
+	labels
+}
+
+fun LargeTestSeriesIndex(i: I64, reverse: Bool) -> I64 {
+	if reverse {
+		(i * 17 + 3) % 28
+	} else {
+		(i * 11 + 5) % 28
+	}
+}
+
+fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! String {
+	var jj = 0
+	for jj < 6 {
+		let j = if reverse { 5 - jj } else { jj }
+		let help = if j % 3 == 0 { "Counter family " + I64ToString(j) } else { "" }
+		let c = try reg.Counter("counter_" + I64ToString(j) + "_total", help)
+		var i = 0
+		for i < 28 {
+			let idx = LargeTestSeriesIndex(i, reverse)
+			_ = try c.AddWith(LargeTestLabels(idx), (idx + 1) as F64 * 0.5)
+			i += 1
+		}
+		jj += 1
+	}
+	jj = 0
+	for jj < 5 {
+		let j = if reverse { 4 - jj } else { jj }
+		let help = if j % 2 == 0 { "Gauge family " + I64ToString(j) } else { "" }
+		let g = try reg.Gauge("gauge_" + I64ToString(j), help)
+		var i = 0
+		for i < 28 {
+			let idx = LargeTestSeriesIndex(i, reverse)
+			let v = if idx == 0 {
+				NaN()
+			} else if idx == 1 {
+				PosInf()
+			} else if idx == 2 {
+				NegInf()
+			} else {
+				idx as F64 - 10.0
+			}
+			_ = try g.SetWith(LargeTestLabels(idx), v)
+			i += 1
+		}
+		jj += 1
+	}
+	jj = 0
+	for jj < 4 {
+		let j = if reverse { 3 - jj } else { jj }
+		let help = if j % 2 == 0 { "Histogram family " + I64ToString(j) } else { "" }
+		let h = try reg.Histogram("histogram_" + I64ToString(j) + "_seconds", help, [0.1, 0.5, 1.0])
+		var i = 0
+		for i < 28 {
+			let idx = LargeTestSeriesIndex(i, reverse)
+			_ = try h.ObserveWith(LargeTestLabels(idx), (idx % 8) as F64 * 0.15)
+			i += 1
+		}
+		jj += 1
+	}
+	jj = 0
+	for jj < 3 {
+		let j = if reverse { 2 - jj } else { jj }
+		let help = if j != 1 { "Summary family " + I64ToString(j) } else { "" }
+		let name = if j == 0 { "a_summary_0_seconds" } else { "summary_" + I64ToString(j) + "_seconds" }
+		let s = try reg.Summary(name, help, [0.5, 0.9])
+		var i = 0
+		for i < 28 {
+			let idx = LargeTestSeriesIndex(i, reverse)
+			_ = try s.ObserveWith(LargeTestLabels(idx), (idx + 1) as F64)
+			i += 1
+		}
+		jj += 1
+	}
+	.Ok(.())
+}
+
+@Test
+fun TestLargeRegistryRenderDeterministicAndEscaped(t: ^testing.Test) {
+	let constLabels: Map[String, String] = ["a_const": "1", "env": "prod", "region": "eu\"1\\2"]
+	let regA = match Registry.WithOptions("mega_app", constLabels) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let regB = match Registry.WithOptions("mega_app", constLabels) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match PopulateLargeRegistry(regA, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match PopulateLargeRegistry(regB, true) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(regA.MetricCount(), 18)
+	let outA = regA.Render()
+	let outB = regB.Render()
+	t.Assert(outA == outB, "render differs by insertion order")
+	t.Assert(outA == regA.Render(), "render not deterministic")
+	t.Assert(outA.Len() > 50000, "large registry render should not truncate")
+	t.Assert(outA.EndsWith("\n"), "missing trailing newline")
+	t.Assert(!outA.Contains("\r"), "unexpected CR")
+
+	// Exact line count: 176 counter + 148 gauge + 678 histogram + 341 summary = 1343.
+	var newlines = 0
+	var ci = 0
+	for ci < outA.Len() {
+		if outA.ByteAt(ci) == b'\n' {
+			newlines += 1
+		}
+		ci += 1
+	}
+	t.Assert(newlines == 1343, "unexpected line count: " + I64ToString(newlines))
+
+	// Deterministic lexicographical family order across metric types and registration order.
+	var names = List[String].WithCapacity(18)
+	var j = 0
+	for j < 6 {
+		names.Push("mega_app_counter_" + I64ToString(j) + "_total")
+		j += 1
+	}
+	var gi = 0
+	for gi < 5 {
+		names.Push("mega_app_gauge_" + I64ToString(gi))
+		gi += 1
+	}
+	var hi = 0
+	for hi < 4 {
+		names.Push("mega_app_histogram_" + I64ToString(hi) + "_seconds")
+		hi += 1
+	}
+	names.Push("mega_app_a_summary_0_seconds")
+	names.Push("mega_app_summary_1_seconds")
+	names.Push("mega_app_summary_2_seconds")
+	SortStrings(var names)
+	var prevPos = -1
+	var ni = 0
+	for ni < names.Len() {
+		let pos = FindSubstr(outA, "# TYPE " + names[ni] + " ")
+		t.Assert(pos > prevPos, "bad order for " + names[ni] + " pos=" + I64ToString(pos) + " prev=" + I64ToString(prevPos))
+		prevPos = pos
+		ni += 1
+	}
+
+	// Escaped variable and constant label values preserve sorted merged label order.
+	t.Assert(regA.MetricCount() == 18, "metric count")
+	t.Assert(outA.Contains("mega_app_counter_0_total{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\"} 0.5\n"), "counter line")
+	t.Assert(outA.Contains("k=\"q\\\"b\\\\c\\n\""), "escaped variable label")
+	t.Assert(outA.Contains("k=\"\",method=\"POST\""), "empty label value")
+	t.Assert(outA.Contains("mega_app_gauge_0{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\"} NaN\n"), "gauge NaN line")
+	t.Assert(outA.Contains("mega_app_histogram_0_seconds_bucket{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\",le=\"0.1\"} 1\n"), "hist bucket line")
+	t.Assert(outA.Contains("mega_app_a_summary_0_seconds{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\",quantile=\"0.5\"} 1\n"), "summary quantile line")
 }
 
 fun FindSubstr(hay: String, needle: String) -> I64 {
