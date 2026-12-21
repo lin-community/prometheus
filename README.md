@@ -90,6 +90,10 @@ pub fun Main() -> I64 {
 }
 ```
 
+## Known Limitations
+
+- **Label cardinality**: there is no limit on the number of label series; arbitrary label values create new series and can grow memory without bound. A configurable `maxSeries` cap is planned but not yet implemented.
+
 ## License
 
 Apache-2.0
