@@ -26,6 +26,13 @@ fun IsErrLabelSet(res: LabelSet ! String) -> Bool {
 	}
 }
 
+fun IsErr[T](res: T ! String) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+}
+
 @Test
 fun TestMetricAndLabelValidation(t: ^testing.Test) {
 	// Valid metric names: [a-zA-Z_:][a-zA-Z0-9_:]*
@@ -1157,6 +1164,7 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 		constPairs: []
 		indexByKey: [:]
 		series: []
+		maxSeries: DEFAULT_MAX_SERIES
 	})
 	let attachRes = AttachConstLabelsShared[CounterInner](mu, ["le": "x"], (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 		st.constLabels = merged
@@ -1364,6 +1372,450 @@ fun TestLargeRegistryRenderDeterministicAndEscaped(t: ^testing.Test) {
 	t.Assert(outA.Contains("mega_app_gauge_0{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\"} NaN\n"), "gauge NaN line")
 	t.Assert(outA.Contains("mega_app_histogram_0_seconds_bucket{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\",le=\"0.1\"} 1\n"), "hist bucket line")
 	t.Assert(outA.Contains("mega_app_a_summary_0_seconds{a_const=\"1\",env=\"prod\",k=\"val_0\",method=\"GET\",region=\"eu\\\"1\\\\2\",quantile=\"0.5\"} 1\n"), "summary quantile line")
+}
+
+@Test
+fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
+	t.Equal(DEFAULT_MAX_SERIES, 10000)
+
+	let defC = match Counter.New("cap_default_counter_total", "Default cap") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(defC.MaxSeries(), DEFAULT_MAX_SERIES)
+	t.Assert(IsErr(defC.WithMaxSeries(0)))
+	t.Assert(IsErr(defC.WithMaxSeries(-3)))
+	t.Equal(defC.MaxSeries(), DEFAULT_MAX_SERIES)
+	match Counter.NewWithMaxSeries("bad_cap_counter_total", "Bad cap", 0) {
+		.Ok(_) => t.Assert(false, "zero maxSeries must be rejected")
+		.Err(_) => {}
+	}
+	match Counter.NewWithMaxSeries("bad_cap_counter_total", "Bad cap", -1) {
+		.Ok(_) => t.Assert(false, "negative maxSeries must be rejected")
+		.Err(_) => {}
+	}
+
+	let defG = match Gauge.New("cap_default_gauge", "Default cap") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(defG.MaxSeries(), DEFAULT_MAX_SERIES)
+	match Gauge.NewWithMaxSeries("bad_cap_gauge", "Bad cap", 0) {
+		.Ok(_) => t.Assert(false, "zero maxSeries must be rejected")
+		.Err(_) => {}
+	}
+
+	let defH = match Histogram.New("cap_default_hist_seconds", "Default cap", [0.1]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(defH.MaxSeries(), DEFAULT_MAX_SERIES)
+	match Histogram.NewWithMaxSeries("bad_cap_hist_seconds", "Bad cap", [0.1], -2) {
+		.Ok(_) => t.Assert(false, "negative maxSeries must be rejected")
+		.Err(_) => {}
+	}
+
+	let defS = match Summary.New("cap_default_summary_seconds", "Default cap", [0.5]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(defS.MaxSeries(), DEFAULT_MAX_SERIES)
+	match Summary.NewWithMaxSeries("bad_cap_summary_seconds", "Bad cap", [0.5], 0) {
+		.Ok(_) => t.Assert(false, "zero maxSeries must be rejected")
+		.Err(_) => {}
+	}
+
+	// Instance builder configures the cap and returns the same handle.
+	let instanceC = match Counter.New("cap_instance_counter_total", "Instance cap") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let configuredC = match instanceC.WithMaxSeries(1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(configuredC.MaxSeries(), 1)
+	t.Assert(!IsErrUnit(configuredC.IncWith(["id": "a"])))
+	t.Assert(IsErrUnit(configuredC.IncWith(["id": "b"])))
+	t.Equal(configuredC.SeriesCount(), 1)
+
+	let rejectedLabels = match LabelSet.New(["id": "c"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Counter: cap 2 rejects a third series, existing series still updates.
+	let c = match Counter.NewWithMaxSeries("cap_counter_total", "Capped counter", 2) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(c.MaxSeries(), 2)
+	t.Assert(!IsErrUnit(c.AddWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(c.IncWith(["id": "b"])))
+	t.Assert(IsErrUnit(c.AddWith(["id": "c"], 1.0)))
+	t.Assert(IsErrUnit(c.IncWith(["id": "c"])))
+	t.Assert(IsErrUnit(c.AddWithSet(rejectedLabels, 1.0)))
+	match c.WithLabels(["id": "c"]) {
+		.Ok(_) => t.Assert(false, "WithLabels must reject new series beyond cap")
+		.Err(_) => {}
+	}
+	match c.WithLabelSet(rejectedLabels) {
+		.Ok(_) => t.Assert(false, "WithLabelSet must reject new series beyond cap")
+		.Err(_) => {}
+	}
+	t.Equal(c.SeriesCount(), 2)
+	t.Assert(!IsErrUnit(c.AddWith(["id": "a"], 2.0)))
+	t.Equal(c.GetWith(["id": "a"]), 3.0)
+	t.Equal(c.GetWith(["id": "c"]), 0.0)
+	let cRender = c.Render()
+	t.Assert(!cRender.Contains("id=\"c\""), "rejected counter series must not render")
+	t.Assert(cRender.Contains("cap_counter_total{id=\"a\"} 3\n"), "existing counter series must render")
+
+	// Gauge: cap 2 rejects a third series, existing series still updates.
+	let g = match Gauge.NewWithMaxSeries("cap_gauge", "Capped gauge", 2) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(g.SetWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(g.IncWith(["id": "b"])))
+	t.Assert(IsErrUnit(g.SetWith(["id": "c"], 1.0)))
+	t.Assert(IsErrUnit(g.SetWithSet(rejectedLabels, 1.0)))
+	match g.WithLabels(["id": "c"]) {
+		.Ok(_) => t.Assert(false, "WithLabels must reject new gauge series beyond cap")
+		.Err(_) => {}
+	}
+	t.Equal(g.SeriesCount(), 2)
+	t.Assert(!IsErrUnit(g.AddWith(["id": "a"], 2.0)))
+	t.Equal(g.GetWith(["id": "a"]), 3.0)
+	t.Equal(g.GetWith(["id": "c"]), 0.0)
+	let gRender = g.Render()
+	t.Assert(!gRender.Contains("id=\"c\""), "rejected gauge series must not render")
+	t.Assert(gRender.Contains("cap_gauge{id=\"a\"} 3\n"), "existing gauge series must render")
+
+	// Histogram: cap 2 rejects a third series, existing series still observes.
+	let h = match Histogram.NewWithMaxSeries("cap_hist_seconds", "Capped hist", [0.1, 1.0], 2) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(h.ObserveWith(["id": "a"], 0.05)))
+	t.Assert(!IsErrUnit(h.ObserveWith(["id": "b"], 0.5)))
+	t.Assert(IsErrUnit(h.ObserveWith(["id": "c"], 0.5)))
+	t.Assert(IsErrUnit(h.ObserveWithSet(rejectedLabels, 0.5)))
+	match h.WithLabels(["id": "c"]) {
+		.Ok(_) => t.Assert(false, "WithLabels must reject new histogram series beyond cap")
+		.Err(_) => {}
+	}
+	t.Equal(h.SeriesCount(), 2)
+	t.Assert(!IsErrUnit(h.ObserveWith(["id": "a"], 0.5)))
+	t.Equal(h.CountWith(["id": "a"]), 2)
+	t.Equal(h.CountWith(["id": "c"]), 0)
+	let hRender = h.Render()
+	t.Assert(!hRender.Contains("id=\"c\""), "rejected histogram series must not render")
+	t.Assert(hRender.Contains("cap_hist_seconds_bucket{id=\"a\",le=\"0.1\"} 1\n"), "existing histogram series must render")
+
+	// Summary: cap 2 rejects a third series, existing series still observes.
+	let s = match Summary.NewWithMaxSeries("cap_summary_seconds", "Capped summary", [0.5, 0.9], 2) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(s.ObserveWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(s.ObserveWith(["id": "b"], 2.0)))
+	t.Assert(IsErrUnit(s.ObserveWith(["id": "c"], 3.0)))
+	t.Assert(IsErrUnit(s.ObserveWithSet(rejectedLabels, 3.0)))
+	match s.WithLabels(["id": "c"]) {
+		.Ok(_) => t.Assert(false, "WithLabels must reject new summary series beyond cap")
+		.Err(_) => {}
+	}
+	t.Equal(s.SeriesCount(), 2)
+	t.Assert(!IsErrUnit(s.ObserveWith(["id": "a"], 5.0)))
+	t.Equal(s.CountWith(["id": "a"]), 2)
+	t.Equal(s.CountWith(["id": "c"]), 0)
+	let sRender = s.Render()
+	t.Assert(!sRender.Contains("id=\"c\""), "rejected summary series must not render")
+	t.Assert(sRender.Contains("cap_summary_seconds_count{id=\"a\"} 2\n"), "existing summary series must render")
+
+	// Unit-returning unlabeled methods reject new series safely once the cap is full.
+	let unitC = match Counter.NewWithMaxSeries("cap_unit_counter_total", "Unit reject", 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(unitC.IncWith(["id": "a"])))
+	unitC.Inc()
+	t.Equal(unitC.SeriesCount(), 1)
+	t.Equal(unitC.Get(), 0.0)
+	t.Assert(IsErrUnit(unitC.Add(1.0)))
+	t.Equal(unitC.Get(), 0.0)
+	let unitCRender = unitC.Render()
+	t.Assert(!unitCRender.Contains("cap_unit_counter_total 1\n"), "unlabeled counter series must be rejected")
+	t.Assert(unitC.DeleteLabelValues(["id": "a"]))
+	unitC.Inc()
+	t.Equal(unitC.SeriesCount(), 1)
+	t.Equal(unitC.Get(), 1.0)
+
+	let unitG = match Gauge.NewWithMaxSeries("cap_unit_gauge", "Unit reject", 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(unitG.SetWith(["id": "a"], 1.0)))
+	unitG.Set(5.0)
+	t.Equal(unitG.SeriesCount(), 1)
+	t.Equal(unitG.Get(), 0.0)
+	t.Assert(unitG.DeleteLabelValues(["id": "a"]))
+	unitG.Set(5.0)
+	t.Equal(unitG.Get(), 5.0)
+
+	let unitH = match Histogram.NewWithMaxSeries("cap_unit_hist_seconds", "Unit reject", [0.1], 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(unitH.ObserveWith(["id": "a"], 0.05)))
+	unitH.Observe(0.5)
+	t.Equal(unitH.SeriesCount(), 1)
+	t.Equal(unitH.Count(), 0)
+	t.Assert(unitH.DeleteLabelValues(["id": "a"]))
+	unitH.Observe(0.5)
+	t.Equal(unitH.Count(), 1)
+
+	let unitS = match Summary.NewWithMaxSeries("cap_unit_summary_seconds", "Unit reject", [0.5], 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(unitS.ObserveWith(["id": "a"], 1.0)))
+	unitS.Observe(2.0)
+	t.Equal(unitS.SeriesCount(), 1)
+	t.Equal(unitS.Count(), 0)
+	t.Assert(unitS.DeleteLabelValues(["id": "a"]))
+	unitS.Observe(2.0)
+	t.Equal(unitS.Count(), 1)
+
+	// Bound LabeledCounter handles cannot bypass the cap after deletion.
+	let boundC = match Counter.NewWithMaxSeries("cap_bound_counter_total", "Bound reject", 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let boundA = match boundC.WithLabels(["id": "a"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(boundC.DeleteLabelValues(["id": "a"]))
+	t.Assert(!IsErrUnit(boundC.IncWith(["id": "b"])))
+	boundA.Inc()
+	t.Assert(IsErrUnit(boundA.Add(1.0)))
+	t.Equal(boundC.SeriesCount(), 1)
+	t.Equal(boundC.GetWith(["id": "a"]), 0.0)
+	t.Equal(boundC.GetWith(["id": "b"]), 1.0)
+}
+
+@Test
+fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
+	// Counter max 1: delete frees slot for replacement, render excludes removed series.
+	let c = match Counter.NewWithMaxSeries("del_counter_total", "Delete counter", 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(c.AddWith(["id": "a"], 1.0)))
+	t.Assert(IsErrUnit(c.AddWith(["id": "b"], 1.0)))
+	t.Assert(c.DeleteLabelValues(["id": "a"]))
+	t.Equal(c.SeriesCount(), 0)
+	t.Assert(!c.DeleteLabelValues(["id": "a"]))
+	t.Assert(!IsErrUnit(c.AddWith(["id": "b"], 2.0)))
+	t.Equal(c.SeriesCount(), 1)
+	let cRender = c.Render()
+	t.Assert(!cRender.Contains("id=\"a\""), "deleted counter series must not render")
+	t.Assert(cRender.Contains("del_counter_total{id=\"b\"} 2\n"), "replacement counter series must render")
+
+	// Gauge max 1 replacement.
+	let g = match Gauge.NewWithMaxSeries("del_gauge", "Delete gauge", 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(g.SetWith(["id": "a"], 1.0)))
+	t.Assert(IsErrUnit(g.SetWith(["id": "b"], 1.0)))
+	t.Assert(g.DeleteLabelValues(["id": "a"]))
+	t.Assert(!IsErrUnit(g.SetWith(["id": "b"], 3.0)))
+	t.Equal(g.SeriesCount(), 1)
+	t.Equal(g.GetWith(["id": "a"]), 0.0)
+	t.Equal(g.GetWith(["id": "b"]), 3.0)
+	let gRender = g.Render()
+	t.Assert(!gRender.Contains("id=\"a\""), "deleted gauge series must not render")
+	t.Assert(gRender.Contains("del_gauge{id=\"b\"} 3\n"), "replacement gauge series must render")
+
+	// Histogram max 1 replacement.
+	let h = match Histogram.NewWithMaxSeries("del_hist_seconds", "Delete hist", [0.1, 1.0], 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(h.ObserveWith(["id": "a"], 0.05)))
+	t.Assert(IsErrUnit(h.ObserveWith(["id": "b"], 0.5)))
+	t.Assert(h.DeleteLabelValues(["id": "a"]))
+	t.Assert(!IsErrUnit(h.ObserveWith(["id": "b"], 0.5)))
+	t.Equal(h.SeriesCount(), 1)
+	t.Equal(h.CountWith(["id": "a"]), 0)
+	t.Equal(h.CountWith(["id": "b"]), 1)
+	let hRender = h.Render()
+	t.Assert(!hRender.Contains("id=\"a\""), "deleted histogram series must not render")
+	t.Assert(hRender.Contains("del_hist_seconds_count{id=\"b\"} 1\n"), "replacement histogram series must render")
+
+	// Summary max 1 replacement.
+	let s = match Summary.NewWithMaxSeries("del_summary_seconds", "Delete summary", [0.5], 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(s.ObserveWith(["id": "a"], 1.0)))
+	t.Assert(IsErrUnit(s.ObserveWith(["id": "b"], 2.0)))
+	t.Assert(s.DeleteLabelValues(["id": "a"]))
+	t.Assert(!IsErrUnit(s.ObserveWith(["id": "b"], 2.0)))
+	t.Equal(s.SeriesCount(), 1)
+	t.Equal(s.CountWith(["id": "a"]), 0)
+	t.Equal(s.CountWith(["id": "b"]), 1)
+	let sRender = s.Render()
+	t.Assert(!sRender.Contains("id=\"a\""), "deleted summary series must not render")
+	t.Assert(sRender.Contains("del_summary_seconds_count{id=\"b\"} 1\n"), "replacement summary series must render")
+
+	// DeleteLabelValuesSet works with pre-validated LabelSet handles.
+	let setB = match LabelSet.New(["id": "b"]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(c.DeleteLabelValuesSet(setB))
+	t.Equal(c.SeriesCount(), 0)
+	t.Assert(!c.DeleteLabelValuesSet(setB))
+
+	// Deleting a middle series (swap-remove) keeps index lookups intact for all families.
+	let mc = match Counter.NewWithMaxSeries("del_mid_counter_total", "Mid delete", 3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(mc.AddWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(mc.AddWith(["id": "b"], 2.0)))
+	t.Assert(!IsErrUnit(mc.AddWith(["id": "c"], 3.0)))
+	t.Assert(mc.DeleteLabelValues(["id": "b"]))
+	t.Assert(!IsErrUnit(mc.AddWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(mc.AddWith(["id": "c"], 1.0)))
+	t.Assert(!IsErrUnit(mc.AddWith(["id": "d"], 4.0)))
+	t.Equal(mc.SeriesCount(), 3)
+	t.Equal(mc.GetWith(["id": "a"]), 2.0)
+	t.Equal(mc.GetWith(["id": "b"]), 0.0)
+	t.Equal(mc.GetWith(["id": "c"]), 4.0)
+	t.Equal(mc.GetWith(["id": "d"]), 4.0)
+	let mcRender = mc.Render()
+	t.Assert(!mcRender.Contains("id=\"b\""), "middle-deleted counter series must not render")
+	t.Assert(mcRender.Contains("id=\"a\"") && mcRender.Contains("id=\"c\"") && mcRender.Contains("id=\"d\""), "surviving counter series must render")
+
+	let mh = match Histogram.NewWithMaxSeries("del_mid_hist_seconds", "Mid delete", [0.1], 3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(mh.ObserveWith(["id": "a"], 0.05)))
+	t.Assert(!IsErrUnit(mh.ObserveWith(["id": "b"], 0.05)))
+	t.Assert(!IsErrUnit(mh.ObserveWith(["id": "c"], 0.05)))
+	t.Assert(mh.DeleteLabelValues(["id": "b"]))
+	t.Assert(!IsErrUnit(mh.ObserveWith(["id": "a"], 0.05)))
+	t.Assert(!IsErrUnit(mh.ObserveWith(["id": "c"], 0.05)))
+	t.Assert(!IsErrUnit(mh.ObserveWith(["id": "d"], 0.05)))
+	t.Equal(mh.SeriesCount(), 3)
+	t.Equal(mh.CountWith(["id": "a"]), 2)
+	t.Equal(mh.CountWith(["id": "b"]), 0)
+	t.Equal(mh.CountWith(["id": "c"]), 2)
+	t.Equal(mh.CountWith(["id": "d"]), 1)
+	let mhRender = mh.Render()
+	t.Assert(!mhRender.Contains("id=\"b\""), "middle-deleted histogram series must not render")
+	t.Assert(mhRender.Contains("id=\"a\"") && mhRender.Contains("id=\"c\"") && mhRender.Contains("id=\"d\""), "surviving histogram series must render")
+
+	let ms = match Summary.NewWithMaxSeries("del_mid_summary_seconds", "Mid delete", [0.5], 3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsErrUnit(ms.ObserveWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(ms.ObserveWith(["id": "b"], 1.0)))
+	t.Assert(!IsErrUnit(ms.ObserveWith(["id": "c"], 1.0)))
+	t.Assert(ms.DeleteLabelValues(["id": "b"]))
+	t.Assert(!IsErrUnit(ms.ObserveWith(["id": "a"], 1.0)))
+	t.Assert(!IsErrUnit(ms.ObserveWith(["id": "c"], 1.0)))
+	t.Assert(!IsErrUnit(ms.ObserveWith(["id": "d"], 1.0)))
+	t.Equal(ms.SeriesCount(), 3)
+	t.Equal(ms.CountWith(["id": "a"]), 2)
+	t.Equal(ms.CountWith(["id": "b"]), 0)
+	t.Equal(ms.CountWith(["id": "c"]), 2)
+	t.Equal(ms.CountWith(["id": "d"]), 1)
+	let msRender = ms.Render()
+	t.Assert(!msRender.Contains("id=\"b\""), "middle-deleted summary series must not render")
+	t.Assert(msRender.Contains("id=\"a\"") && msRender.Contains("id=\"c\"") && msRender.Contains("id=\"d\""), "surviving summary series must render")
 }
 
 fun FindSubstr(hay: String, needle: String) -> I64 {

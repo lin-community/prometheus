@@ -17,6 +17,20 @@ const RESERVED_QUANTILE_ERR: String = "prometheus: constant label \"quantile\" i
 /// Default maximum number of raw numeric samples retained per `Summary` series for quantile estimation.
 pub const DEFAULT_SUMMARY_MAX_SAMPLES: I64 = 10000
 
+/// Default maximum number of distinct label series retained per metric family.
+pub const DEFAULT_MAX_SERIES: I64 = 10000
+
+const MAX_SERIES_POSITIVE_ERR: String = "prometheus: max series must be positive"
+
+fun SeriesLimitError(maxSeries: I64) -> String {
+	"prometheus: series cardinality limit exceeded (max " + I64ToString(maxSeries) + ")"
+}
+
+fun ValidateMaxSeries(maxSeries: I64) -> Unit ! String {
+	if maxSeries <= 0 { return .Err(MAX_SERIES_POSITIVE_ERR) }
+	.Ok(.())
+}
+
 struct StrSlot {
 	val: String
 }
@@ -31,6 +45,10 @@ struct F64Slot {
 
 struct I64Slot {
 	val: I64
+}
+
+struct BoolSlot {
+	val: Bool
 }
 
 struct F64ListSlot {
@@ -853,6 +871,7 @@ struct CounterInner {
 	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[CounterSeries]
+	maxSeries: I64
 }
 
 /// Monotonically increasing Prometheus `counter` metric supporting both unlabeled and multi-label series.
@@ -867,19 +886,43 @@ pub struct LabeledCounter {
 	pairs: List[LabelPair]
 }
 
-fun CounterAddSeriesLocked(var st: CounterInner, seriesKey: String, pairs: List[LabelPair], delta: F64) {
+fun CounterAddSeriesLocked(var st: CounterInner, seriesKey: String, pairs: List[LabelPair], delta: F64) -> Bool {
 	var idxMap = st.indexByKey
 	var list = st.series
 	if let .Some(idx) = idxMap.Get(seriesKey) {
 		let cur = list[idx]
 		list.Set(idx, CounterSeries{ pairs: cur.pairs; val: cur.val + delta })
-	} else {
-		let idx = list.Len()
-		idxMap.Set(seriesKey, idx)
-		list.Push(CounterSeries{ pairs: pairs; val: delta })
+		st.indexByKey = idxMap
+		st.series = list
+		return true
 	}
+	if list.Len() >= st.maxSeries { return false }
+	let idx = list.Len()
+	idxMap.Set(seriesKey, idx)
+	list.Push(CounterSeries{ pairs: pairs; val: delta })
 	st.indexByKey = idxMap
 	st.series = list
+	true
+}
+
+fun CounterDeleteSeriesLocked(var st: CounterInner, seriesKey: String) -> Bool {
+	let idx = match st.indexByKey.Get(seriesKey) {
+		.Some(i) => i
+		.None => return false
+	}
+	var idxMap = st.indexByKey
+	var list = st.series
+	let lastIdx = list.Len() - 1
+	if idx != lastIdx {
+		let moved = list[lastIdx]
+		list.Set(idx, moved)
+		idxMap.Set(EncodeSeriesKey(moved.pairs), idx)
+	}
+	_ = list.Pop()
+	_ = idxMap.Delete(seriesKey)
+	st.indexByKey = idxMap
+	st.series = list
+	true
 }
 
 fun SiftDownCounterRows(var rows: List[CounterRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
@@ -945,21 +988,23 @@ fun RenderCounterToBuilder(counter: Counter, sb: StringBuilder) {
 def Counter {
 	/// Creates a standalone `Counter` after validating `name`.
 	pub fun New(name: String, help: String) -> Counter ! String {
-		_ = try ValidateMetricName(name)
-		.Ok(Counter{
-			mu: Mutex[CounterInner].New(CounterInner{
-				name: name
-				help: help
-				constLabels: [:]
-				constPairs: []
-				indexByKey: [:]
-				series: []
-			})
-		})
+		let emptyConst: Map[String, String] = [:]
+		Counter.NewWithConstAndMaxSeries(name, help, emptyConst, DEFAULT_MAX_SERIES)
+	}
+
+	/// Creates a standalone `Counter` with an explicit maximum series cardinality.
+	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Counter ! String {
+		let emptyConst: Map[String, String] = [:]
+		Counter.NewWithConstAndMaxSeries(name, help, emptyConst, maxSeries)
 	}
 
 	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Counter ! String {
+		Counter.NewWithConstAndMaxSeries(name, help, constLabels, DEFAULT_MAX_SERIES)
+	}
+
+	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Counter ! String {
 		_ = try ValidateMetricName(name)
+		_ = try ValidateMaxSeries(maxSeries)
 		let cloned = CloneMap(constLabels)
 		.Ok(Counter{
 			mu: Mutex[CounterInner].New(CounterInner{
@@ -969,6 +1014,7 @@ def Counter {
 				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
+				maxSeries: maxSeries
 			})
 		})
 	}
@@ -993,13 +1039,72 @@ def Counter {
 		out.val
 	}
 
+	/// Configures the maximum number of distinct series retained by this counter and returns it.
+	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Counter ! String {
+		_ = try ValidateMaxSeries(maxSeries)
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxSeries = maxSeries
+			*st = cur
+		})
+		.Ok(self)
+	}
+
+	/// Returns the configured maximum number of series for this counter.
+	pub fun MaxSeries(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSeries
+		})
+		out.val
+	}
+
+	/// Returns the current number of series stored in this counter.
+	pub fun SeriesCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.series.Len()
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by `labels`, freeing its cardinality slot.
+	/// Returns `true` if a matching series existed and was removed.
+	pub fun DeleteLabelValues(self, labels: Map[String, String]) -> Bool {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if CounterDeleteSeriesLocked(var cur, key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
+	pub fun DeleteLabelValuesSet(self, labels: LabelSet) -> Bool {
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if CounterDeleteSeriesLocked(var cur, labels.key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
 	/// Increments the unlabeled counter series by `1`.
 
 	pub fun Inc(self) {
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
-			CounterAddSeriesLocked(var cur, "", emptyPairs, 1.0)
+			_ = CounterAddSeriesLocked(var cur, "", emptyPairs, 1.0)
 			*st = cur
 		})
 	}
@@ -1010,12 +1115,17 @@ def Counter {
 		if IsNaN(delta) || delta < 0.0 {
 			return .Err("prometheus: counter delta must be non-negative and non-NaN")
 		}
+		let errCell = box StrSlot{ val: "" }
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
-			CounterAddSeriesLocked(var cur, "", emptyPairs, delta)
+			if !CounterAddSeriesLocked(var cur, "", emptyPairs, delta) {
+				errCell.val = SeriesLimitError(st.maxSeries)
+				return
+			}
 			*st = cur
 		})
+		if errCell.val != "" { return .Err(errCell.val) }
 		.Ok(.())
 	}
 
@@ -1053,7 +1163,10 @@ def Counter {
 				}
 				.Ok(_) => {
 					var cur = *st
-					CounterAddSeriesLocked(var cur, key, pairs, delta)
+					if !CounterAddSeriesLocked(var cur, key, pairs, delta) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1090,7 +1203,10 @@ def Counter {
 				}
 				.Ok(_) => {
 					var cur = *st
-					CounterAddSeriesLocked(var cur, labels.key, labels.pairs, delta)
+					if !CounterAddSeriesLocked(var cur, labels.key, labels.pairs, delta) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1128,7 +1244,10 @@ def Counter {
 				}
 				.Ok(_) => {
 					var cur = *st
-					CounterAddSeriesLocked(var cur, labels.key, labels.pairs, 0.0)
+					if !CounterAddSeriesLocked(var cur, labels.key, labels.pairs, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1150,7 +1269,10 @@ def Counter {
 				}
 				.Ok(_) => {
 					var cur = *st
-					CounterAddSeriesLocked(var cur, key, pairs, 0.0)
+					if !CounterAddSeriesLocked(var cur, key, pairs, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1191,7 +1313,7 @@ def LabeledCounter {
 	pub fun Inc(self) {
 		self.counter.mu.With((st) => {
 			var cur = *st
-			CounterAddSeriesLocked(var cur, self.seriesKey, self.pairs, 1.0)
+			_ = CounterAddSeriesLocked(var cur, self.seriesKey, self.pairs, 1.0)
 			*st = cur
 		})
 	}
@@ -1202,11 +1324,16 @@ def LabeledCounter {
 		if IsNaN(delta) || delta < 0.0 {
 			return .Err("prometheus: counter delta must be non-negative and non-NaN")
 		}
+		let errCell = box StrSlot{ val: "" }
 		self.counter.mu.With((st) => {
 			var cur = *st
-			CounterAddSeriesLocked(var cur, self.seriesKey, self.pairs, delta)
+			if !CounterAddSeriesLocked(var cur, self.seriesKey, self.pairs, delta) {
+				errCell.val = SeriesLimitError(st.maxSeries)
+				return
+			}
 			*st = cur
 		})
+		if errCell.val != "" { return .Err(errCell.val) }
 		.Ok(.())
 	}
 
@@ -1239,6 +1366,7 @@ struct GaugeInner {
 	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[GaugeSeries]
+	maxSeries: I64
 }
 
 /// Arbitrary up-and-down Prometheus `gauge` metric supporting both unlabeled and multi-label series.
@@ -1253,20 +1381,44 @@ pub struct LabeledGauge {
 	pairs: List[LabelPair]
 }
 
-fun GaugeUpdateSeriesLocked(var st: GaugeInner, seriesKey: String, pairs: List[LabelPair], isSet: Bool, arg: F64) {
+fun GaugeUpdateSeriesLocked(var st: GaugeInner, seriesKey: String, pairs: List[LabelPair], isSet: Bool, arg: F64) -> Bool {
 	var idxMap = st.indexByKey
 	var list = st.series
 	if let .Some(idx) = idxMap.Get(seriesKey) {
 		let cur = list[idx]
 		let nextVal = if isSet { arg } else { cur.val + arg }
 		list.Set(idx, GaugeSeries{ pairs: cur.pairs; val: nextVal })
-	} else {
-		let idx = list.Len()
-		idxMap.Set(seriesKey, idx)
-		list.Push(GaugeSeries{ pairs: pairs; val: arg })
+		st.indexByKey = idxMap
+		st.series = list
+		return true
 	}
+	if list.Len() >= st.maxSeries { return false }
+	let idx = list.Len()
+	idxMap.Set(seriesKey, idx)
+	list.Push(GaugeSeries{ pairs: pairs; val: arg })
 	st.indexByKey = idxMap
 	st.series = list
+	true
+}
+
+fun GaugeDeleteSeriesLocked(var st: GaugeInner, seriesKey: String) -> Bool {
+	let idx = match st.indexByKey.Get(seriesKey) {
+		.Some(i) => i
+		.None => return false
+	}
+	var idxMap = st.indexByKey
+	var list = st.series
+	let lastIdx = list.Len() - 1
+	if idx != lastIdx {
+		let moved = list[lastIdx]
+		list.Set(idx, moved)
+		idxMap.Set(EncodeSeriesKey(moved.pairs), idx)
+	}
+	_ = list.Pop()
+	_ = idxMap.Delete(seriesKey)
+	st.indexByKey = idxMap
+	st.series = list
+	true
 }
 
 fun RenderGaugeToBuilder(gauge: Gauge, sb: StringBuilder) {
@@ -1299,21 +1451,23 @@ fun RenderGaugeToBuilder(gauge: Gauge, sb: StringBuilder) {
 def Gauge {
 	/// Creates a standalone `Gauge` after validating `name`.
 	pub fun New(name: String, help: String) -> Gauge ! String {
-		_ = try ValidateMetricName(name)
-		.Ok(Gauge{
-			mu: Mutex[GaugeInner].New(GaugeInner{
-				name: name
-				help: help
-				constLabels: [:]
-				constPairs: []
-				indexByKey: [:]
-				series: []
-			})
-		})
+		let emptyConst: Map[String, String] = [:]
+		Gauge.NewWithConstAndMaxSeries(name, help, emptyConst, DEFAULT_MAX_SERIES)
+	}
+
+	/// Creates a standalone `Gauge` with an explicit maximum series cardinality.
+	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Gauge ! String {
+		let emptyConst: Map[String, String] = [:]
+		Gauge.NewWithConstAndMaxSeries(name, help, emptyConst, maxSeries)
 	}
 
 	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Gauge ! String {
+		Gauge.NewWithConstAndMaxSeries(name, help, constLabels, DEFAULT_MAX_SERIES)
+	}
+
+	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Gauge ! String {
 		_ = try ValidateMetricName(name)
+		_ = try ValidateMaxSeries(maxSeries)
 		let cloned = CloneMap(constLabels)
 		.Ok(Gauge{
 			mu: Mutex[GaugeInner].New(GaugeInner{
@@ -1323,6 +1477,7 @@ def Gauge {
 				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
+				maxSeries: maxSeries
 			})
 		})
 	}
@@ -1347,13 +1502,72 @@ def Gauge {
 		out.val
 	}
 
+	/// Configures the maximum number of distinct series retained by this gauge and returns it.
+	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Gauge ! String {
+		_ = try ValidateMaxSeries(maxSeries)
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxSeries = maxSeries
+			*st = cur
+		})
+		.Ok(self)
+	}
+
+	/// Returns the configured maximum number of series for this gauge.
+	pub fun MaxSeries(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSeries
+		})
+		out.val
+	}
+
+	/// Returns the current number of series stored in this gauge.
+	pub fun SeriesCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.series.Len()
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by `labels`, freeing its cardinality slot.
+	/// Returns `true` if a matching series existed and was removed.
+	pub fun DeleteLabelValues(self, labels: Map[String, String]) -> Bool {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if GaugeDeleteSeriesLocked(var cur, key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
+	pub fun DeleteLabelValuesSet(self, labels: LabelSet) -> Bool {
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if GaugeDeleteSeriesLocked(var cur, labels.key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
 	/// Sets the unlabeled gauge value to `val`.
 
 	pub fun Set(self, val: F64) {
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
-			GaugeUpdateSeriesLocked(var cur, "", emptyPairs, true, val)
+			_ = GaugeUpdateSeriesLocked(var cur, "", emptyPairs, true, val)
 			*st = cur
 		})
 	}
@@ -1376,7 +1590,7 @@ def Gauge {
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
-			GaugeUpdateSeriesLocked(var cur, "", emptyPairs, false, delta)
+			_ = GaugeUpdateSeriesLocked(var cur, "", emptyPairs, false, delta)
 			*st = cur
 		})
 	}
@@ -1410,7 +1624,10 @@ def Gauge {
 				}
 				.Ok(_) => {
 					var cur = *st
-					GaugeUpdateSeriesLocked(var cur, key, pairs, isSet, arg)
+					if !GaugeUpdateSeriesLocked(var cur, key, pairs, isSet, arg) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1428,7 +1645,10 @@ def Gauge {
 				}
 				.Ok(_) => {
 					var cur = *st
-					GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, isSet, arg)
+					if !GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, isSet, arg) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1534,7 +1754,10 @@ def Gauge {
 				}
 				.Ok(_) => {
 					var cur = *st
-					GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, false, 0.0)
+					if !GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1556,7 +1779,10 @@ def Gauge {
 				}
 				.Ok(_) => {
 					var cur = *st
-					GaugeUpdateSeriesLocked(var cur, key, pairs, false, 0.0)
+					if !GaugeUpdateSeriesLocked(var cur, key, pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1597,7 +1823,7 @@ def LabeledGauge {
 	pub fun Set(self, val: F64) {
 		self.gauge.mu.With((st) => {
 			var cur = *st
-			GaugeUpdateSeriesLocked(var cur, self.seriesKey, self.pairs, true, val)
+			_ = GaugeUpdateSeriesLocked(var cur, self.seriesKey, self.pairs, true, val)
 			*st = cur
 		})
 	}
@@ -1619,7 +1845,7 @@ def LabeledGauge {
 	pub fun Add(self, delta: F64) {
 		self.gauge.mu.With((st) => {
 			var cur = *st
-			GaugeUpdateSeriesLocked(var cur, self.seriesKey, self.pairs, false, delta)
+			_ = GaugeUpdateSeriesLocked(var cur, self.seriesKey, self.pairs, false, delta)
 			*st = cur
 		})
 	}
@@ -1669,6 +1895,7 @@ struct HistogramInner {
 	constPairs: List[LabelPair]
 	indexByKey: Map[String, I64]
 	series: List[HistogramSeries]
+	maxSeries: I64
 }
 
 /// Cumulative Prometheus `histogram` metric with sorted deduplicated upper bounds and automatic `+Inf` bucket.
@@ -1720,7 +1947,7 @@ fun ZeroI64List(n: I64) -> List[I64] {
 	out
 }
 
-fun HistogramEnsureOrObserveLocked(var st: HistogramInner, seriesKey: String, pairs: List[LabelPair], hasObs: Bool, v: F64) {
+fun HistogramEnsureOrObserveLocked(var st: HistogramInner, seriesKey: String, pairs: List[LabelPair], hasObs: Bool, v: F64) -> Bool {
 	var idxMap = st.indexByKey
 	var list = st.series
 	let bLen = st.bounds.Len()
@@ -1728,6 +1955,7 @@ fun HistogramEnsureOrObserveLocked(var st: HistogramInner, seriesKey: String, pa
 	if let .Some(idx) = idxMap.Get(seriesKey) {
 		targetIdx = idx
 	} else {
+		if list.Len() >= st.maxSeries { return false }
 		targetIdx = list.Len()
 		idxMap.Set(seriesKey, targetIdx)
 		list.Push(HistogramSeries{
@@ -1758,6 +1986,27 @@ fun HistogramEnsureOrObserveLocked(var st: HistogramInner, seriesKey: String, pa
 	}
 	st.indexByKey = idxMap
 	st.series = list
+	true
+}
+
+fun HistogramDeleteSeriesLocked(var st: HistogramInner, seriesKey: String) -> Bool {
+	let idx = match st.indexByKey.Get(seriesKey) {
+		.Some(i) => i
+		.None => return false
+	}
+	var idxMap = st.indexByKey
+	var list = st.series
+	let lastIdx = list.Len() - 1
+	if idx != lastIdx {
+		let moved = list[lastIdx]
+		list.Set(idx, moved)
+		idxMap.Set(EncodeSeriesKey(moved.pairs), idx)
+	}
+	_ = list.Pop()
+	_ = idxMap.Delete(seriesKey)
+	st.indexByKey = idxMap
+	st.series = list
+	true
 }
 
 fun SiftDownHistogramRows(var rows: List[HistogramRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
@@ -1847,6 +2096,12 @@ def Histogram {
 		Histogram.NewWithConst(name, help, buckets, emptyConst)
 	}
 
+	/// Creates a standalone `Histogram` with sorted bounds and an explicit maximum series cardinality.
+	pub fun NewWithMaxSeries(name: String, help: String, buckets: List[F64], maxSeries: I64) -> Histogram ! String {
+		let emptyConst: Map[String, String] = [:]
+		Histogram.NewWithConstAndMaxSeries(name, help, buckets, emptyConst, maxSeries)
+	}
+
 	/// Creates a standalone `Histogram` using `DefaultBuckets()`.
 
 	pub fun WithDefaultBuckets(name: String, help: String) -> Histogram ! String {
@@ -1854,7 +2109,12 @@ def Histogram {
 	}
 
 	fun NewWithConst(name: String, help: String, buckets: List[F64], constLabels: Map[String, String]) -> Histogram ! String {
+		Histogram.NewWithConstAndMaxSeries(name, help, buckets, constLabels, DEFAULT_MAX_SERIES)
+	}
+
+	fun NewWithConstAndMaxSeries(name: String, help: String, buckets: List[F64], constLabels: Map[String, String], maxSeries: I64) -> Histogram ! String {
 		_ = try ValidateMetricName(name)
+		_ = try ValidateMaxSeries(maxSeries)
 		if constLabels.Has("le") {
 			return .Err("prometheus: constant label \"le\" is reserved for histogram buckets")
 		}
@@ -1869,6 +2129,7 @@ def Histogram {
 				constPairs: CanonicalLabelPairs(cloned)
 				indexByKey: [:]
 				series: []
+				maxSeries: maxSeries
 			})
 		})
 	}
@@ -1903,13 +2164,72 @@ def Histogram {
 		out.val
 	}
 
+	/// Configures the maximum number of distinct series retained by this histogram and returns it.
+	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Histogram ! String {
+		_ = try ValidateMaxSeries(maxSeries)
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxSeries = maxSeries
+			*st = cur
+		})
+		.Ok(self)
+	}
+
+	/// Returns the configured maximum number of series for this histogram.
+	pub fun MaxSeries(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSeries
+		})
+		out.val
+	}
+
+	/// Returns the current number of series stored in this histogram.
+	pub fun SeriesCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.series.Len()
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by `labels`, freeing its cardinality slot.
+	/// Returns `true` if a matching series existed and was removed.
+	pub fun DeleteLabelValues(self, labels: Map[String, String]) -> Bool {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if HistogramDeleteSeriesLocked(var cur, key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
+	pub fun DeleteLabelValuesSet(self, labels: LabelSet) -> Bool {
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if HistogramDeleteSeriesLocked(var cur, labels.key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
 	/// Records observation `v` in the unlabeled histogram series.
 
 	pub fun Observe(self, v: F64) {
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
-			HistogramEnsureOrObserveLocked(var cur, "", emptyPairs, true, v)
+			_ = HistogramEnsureOrObserveLocked(var cur, "", emptyPairs, true, v)
 			*st = cur
 		})
 	}
@@ -1951,7 +2271,10 @@ def Histogram {
 				}
 				.Ok(_) => {
 					var cur = *st
-					HistogramEnsureOrObserveLocked(var cur, key, pairs, true, v)
+					if !HistogramEnsureOrObserveLocked(var cur, key, pairs, true, v) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -1999,7 +2322,10 @@ def Histogram {
 				}
 				.Ok(_) => {
 					var cur = *st
-					HistogramEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v)
+					if !HistogramEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2043,7 +2369,10 @@ def Histogram {
 				}
 				.Ok(_) => {
 					var cur = *st
-					HistogramEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0)
+					if !HistogramEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2065,7 +2394,10 @@ def Histogram {
 				}
 				.Ok(_) => {
 					var cur = *st
-					HistogramEnsureOrObserveLocked(var cur, key, pairs, false, 0.0)
+					if !HistogramEnsureOrObserveLocked(var cur, key, pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2106,7 +2438,7 @@ def LabeledHistogram {
 	pub fun Observe(self, v: F64) {
 		self.histogram.mu.With((st) => {
 			var cur = *st
-			HistogramEnsureOrObserveLocked(var cur, self.seriesKey, self.pairs, true, v)
+			_ = HistogramEnsureOrObserveLocked(var cur, self.seriesKey, self.pairs, true, v)
 			*st = cur
 		})
 	}
@@ -2166,6 +2498,7 @@ struct SummaryInner {
 	indexByKey: Map[String, I64]
 	series: List[SummarySeries]
 	maxSamples: I64
+	maxSeries: I64
 	rngState: I64
 }
 
@@ -2270,13 +2603,14 @@ fun ComputeSeriesQuantiles(sortedSamples: List[F64], quantiles: List[F64]) -> Li
 	out
 }
 
-fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs: List[LabelPair], hasObs: Bool, v: F64) {
+fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs: List[LabelPair], hasObs: Bool, v: F64) -> Bool {
 	var idxMap = st.indexByKey
 	var list = st.series
 	var targetIdx = -1
 	if let .Some(idx) = idxMap.Get(seriesKey) {
 		targetIdx = idx
 	} else {
+		if list.Len() >= st.maxSeries { return false }
 		targetIdx = list.Len()
 		idxMap.Set(seriesKey, targetIdx)
 		let emptySamples: List[F64] = []
@@ -2321,6 +2655,27 @@ fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs:
 	}
 	st.indexByKey = idxMap
 	st.series = list
+	true
+}
+
+fun SummaryDeleteSeriesLocked(var st: SummaryInner, seriesKey: String) -> Bool {
+	let idx = match st.indexByKey.Get(seriesKey) {
+		.Some(i) => i
+		.None => return false
+	}
+	var idxMap = st.indexByKey
+	var list = st.series
+	let lastIdx = list.Len() - 1
+	if idx != lastIdx {
+		let moved = list[lastIdx]
+		list.Set(idx, moved)
+		idxMap.Set(EncodeSeriesKey(moved.pairs), idx)
+	}
+	_ = list.Pop()
+	_ = idxMap.Delete(seriesKey)
+	st.indexByKey = idxMap
+	st.series = list
+	true
 }
 
 fun SiftDownSummaryRows(var rows: List[SummaryRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
@@ -2415,7 +2770,13 @@ def Summary {
 	/// Creates a standalone `Summary` capturing at most `maxSamples` retained samples per series via reservoir sampling.
 	pub fun NewWithMaxSamples(name: String, help: String, quantiles: List[F64], maxSamples: I64) -> Summary ! String {
 		let emptyConst: Map[String, String] = [:]
-		Summary.NewWithConstAndMaxSamples(name, help, quantiles, emptyConst, maxSamples)
+		Summary.NewWithConstAndLimits(name, help, quantiles, emptyConst, maxSamples, DEFAULT_MAX_SERIES)
+	}
+
+	/// Creates a standalone `Summary` with an explicit maximum series cardinality.
+	pub fun NewWithMaxSeries(name: String, help: String, quantiles: List[F64], maxSeries: I64) -> Summary ! String {
+		let emptyConst: Map[String, String] = [:]
+		Summary.NewWithConstAndLimits(name, help, quantiles, emptyConst, DEFAULT_SUMMARY_MAX_SAMPLES, maxSeries)
 	}
 
 	/// Creates a standalone `Summary` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
@@ -2425,11 +2786,12 @@ def Summary {
 	}
 
 	fun NewWithConst(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String]) -> Summary ! String {
-		Summary.NewWithConstAndMaxSamples(name, help, quantiles, constLabels, DEFAULT_SUMMARY_MAX_SAMPLES)
+		Summary.NewWithConstAndLimits(name, help, quantiles, constLabels, DEFAULT_SUMMARY_MAX_SAMPLES, DEFAULT_MAX_SERIES)
 	}
 
-	fun NewWithConstAndMaxSamples(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String], maxSamples: I64) -> Summary ! String {
+	fun NewWithConstAndLimits(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String], maxSamples: I64, maxSeries: I64) -> Summary ! String {
 		_ = try ValidateMetricName(name)
+		_ = try ValidateMaxSeries(maxSeries)
 		if constLabels.Has("quantile") {
 			return .Err("prometheus: constant label \"quantile\" is reserved for summary quantiles")
 		}
@@ -2448,6 +2810,7 @@ def Summary {
 				indexByKey: [:]
 				series: []
 				maxSamples: maxSamples
+				maxSeries: maxSeries
 				rngState: 1
 			})
 		})
@@ -2519,13 +2882,72 @@ def Summary {
 		out.val
 	}
 
+	/// Configures the maximum number of distinct series retained by this summary and returns it.
+	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Summary ! String {
+		_ = try ValidateMaxSeries(maxSeries)
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxSeries = maxSeries
+			*st = cur
+		})
+		.Ok(self)
+	}
+
+	/// Returns the configured maximum number of series for this summary.
+	pub fun MaxSeries(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSeries
+		})
+		out.val
+	}
+
+	/// Returns the current number of series stored in this summary.
+	pub fun SeriesCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.series.Len()
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by `labels`, freeing its cardinality slot.
+	/// Returns `true` if a matching series existed and was removed.
+	pub fun DeleteLabelValues(self, labels: Map[String, String]) -> Bool {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if SummaryDeleteSeriesLocked(var cur, key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
+	pub fun DeleteLabelValuesSet(self, labels: LabelSet) -> Bool {
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if SummaryDeleteSeriesLocked(var cur, labels.key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
 	/// Records observation `v` in the unlabeled summary series.
 
 	pub fun Observe(self, v: F64) {
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
-			SummaryEnsureOrObserveLocked(var cur, "", emptyPairs, true, v)
+			_ = SummaryEnsureOrObserveLocked(var cur, "", emptyPairs, true, v)
 			*st = cur
 		})
 	}
@@ -2574,7 +2996,10 @@ def Summary {
 				}
 				.Ok(_) => {
 					var cur = *st
-					SummaryEnsureOrObserveLocked(var cur, key, pairs, true, v)
+					if !SummaryEnsureOrObserveLocked(var cur, key, pairs, true, v) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2622,7 +3047,10 @@ def Summary {
 				}
 				.Ok(_) => {
 					var cur = *st
-					SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v)
+					if !SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2686,7 +3114,10 @@ def Summary {
 				}
 				.Ok(_) => {
 					var cur = *st
-					SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0)
+					if !SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2730,7 +3161,10 @@ def Summary {
 				}
 				.Ok(_) => {
 					var cur = *st
-					SummaryEnsureOrObserveLocked(var cur, key, pairs, false, 0.0)
+					if !SummaryEnsureOrObserveLocked(var cur, key, pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
 					*st = cur
 				}
 			}
@@ -2771,7 +3205,7 @@ def LabeledSummary {
 	pub fun Observe(self, v: F64) {
 		self.summary.mu.With((st) => {
 			var cur = *st
-			SummaryEnsureOrObserveLocked(var cur, self.seriesKey, self.pairs, true, v)
+			_ = SummaryEnsureOrObserveLocked(var cur, self.seriesKey, self.pairs, true, v)
 			*st = cur
 		})
 	}

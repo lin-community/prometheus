@@ -17,6 +17,9 @@ Zero-dependency Prometheus Text Exposition Format (`0.0.4`) metrics (`Counter`, 
   - `LabelSet.New(labels)` pre-validates label names and caches canonical pairs + the injective series key for reuse through `*WithSet` / `WithLabelSet` methods (`AddWithSet`, `IncWithSet`, `GetWithSet`, `SetWithSet`, `ObserveWithSet`, `QuantileWithSet`, ...).
 - **Deterministic Canonical Exposition**:
   - `Registry` supports optional `namespace` prefixing and constant default labels (`WithNamespace`, `WithConstLabels`, `WithOptions`), rejects conflicting metric types or bucket/quantile definitions under the same name, and renders metric families, series, and label keys in deterministic lexicographical order with trailing `\n`.
+- **Bounded Series Cardinality & Cleanup**:
+  - Every `Counter`, `Gauge`, `Histogram`, and `Summary` caps distinct series at `DEFAULT_MAX_SERIES` (10,000) by default; configure with `WithMaxSeries(n)` or `NewWithMaxSeries(...)`. Once the cap is reached, Result-returning APIs return a controlled error and Unit-returning APIs safely reject new series while existing series keep updating.
+  - `DeleteLabelValues(labels)` / `DeleteLabelValuesSet(labelSet)` remove a series, reclaim its cardinality slot, and exclude it from subsequent renders; `SeriesCount()` and `MaxSeries()` expose current cardinality state.
 - **Concurrency-Safe `std.http` Integration**:
   - `Registry`, `Counter`, `Gauge`, `Histogram`, and `Summary` are `Mutex`-backed value handles that can be safely captured and updated across concurrent `std.http.Serve` tasks.
   - Built-in `CONTENT_TYPE` (`text/plain; version=0.0.4; charset=utf-8`), `Response()`, `HandleMetrics(req)` (`200 OK` for `GET`/`HEAD`, `405 Method Not Allowed` with `Allow: GET, HEAD` otherwise), and `Handler()`.
@@ -92,7 +95,7 @@ pub fun Main() -> I64 {
 
 ## Known Limitations
 
-- **Label cardinality**: there is no limit on the number of label series; arbitrary label values create new series and can grow memory without bound. A configurable `maxSeries` cap is planned but not yet implemented.
+- **Label cardinality**: each metric family bounds distinct series to `DEFAULT_MAX_SERIES` (10,000) by default (shared by labeled and unlabeled series). Configure the cap with `WithMaxSeries` / `NewWithMaxSeries` and reclaim slots with `DeleteLabelValues` / `DeleteLabelValuesSet`; updates that would create a new series beyond the cap are rejected with an error (Result APIs) or safely ignored (Unit APIs).
 
 ## License
 
