@@ -21,13 +21,13 @@ Zero-dependency Prometheus Text Exposition Format (`0.0.4`) metrics (`Counter`, 
   - Every `Counter`, `Gauge`, `Histogram`, and `Summary` caps distinct series at `DEFAULT_MAX_SERIES` (10,000) by default; configure with `WithMaxSeries(n)` or `NewWithMaxSeries(...)`. Once the cap is reached, Result-returning APIs return a controlled error and Unit-returning APIs safely reject new series while existing series keep updating.
   - `DeleteLabelValues(labels)` / `DeleteLabelValuesSet(labelSet)` remove a series, reclaim its cardinality slot, and exclude it from subsequent renders; `SeriesCount()` and `MaxSeries()` expose current cardinality state.
 - **Concurrency-Safe `std.http` Integration**:
-  - `Registry`, `Counter`, `Gauge`, `Histogram`, and `Summary` are `Mutex`-backed value handles that can be safely captured and updated across concurrent `std.http.Serve` tasks.
+  - `Registry`, `Counter`, `Gauge`, `Histogram`, and `Summary` are `Mutex`-backed value handles that can be safely captured and updated across concurrent `http.Server.Serve` tasks.
   - Built-in `CONTENT_TYPE` (`text/plain; version=0.0.4; charset=utf-8`), `Response()`, `HandleMetrics(req)` (`200 OK` for `GET`/`HEAD`, `405 Method Not Allowed` with `Allow: GET, HEAD` otherwise), and `Handler()`.
 
 ## Benchmarks
 
 ```bash
-lin bench --samples 5 --time 500ms
+lin bench --samples 5 --time 200ms
 ```
 
 Covers the labeled handle hot path (`WithLabels`), raw `*With`, `LabelSet` (`*WithSet`), capped `Summary` observe + render, and full `Registry.Render` with const labels and multiple metric families.
@@ -48,6 +48,7 @@ lin fetch
 ```lin
 import prometheus
 import std.http
+import std.net
 
 fun SetupMetrics() -> struct(prometheus.Registry, prometheus.Counter, prometheus.Gauge, prometheus.Histogram, prometheus.Summary) ! String {
 	let reg = try prometheus.Registry.WithOptions("myapp", ["env": "prod"])
@@ -68,7 +69,17 @@ pub fun Main() -> I64 {
 	}
 
 	// Serve application routes alongside the /metrics scrape endpoint on 127.0.0.1:9090
-	let res = http.Serve("127.0.0.1", 9090, (req: http.Request) => {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 9090u16)
+	var srv = match http.Server.Bind(addr, http.ServerOptions{}) {
+		.Ok(s) => s
+		.Err(err) => {
+			Println("bind error: " + err.ToString())
+			return 1
+		}
+	}
+	defer { srv.Close() }
+
+	let res = srv.Serve((req: http.Request) => {
 		if req.path == "/metrics" {
 			return reg.HandleMetrics(req)
 		}
@@ -86,7 +97,7 @@ pub fun Main() -> I64 {
 	match res {
 		.Ok(_) => 0
 		.Err(err) => {
-			Println("server error: " + err)
+			Println("server error: " + err.ToString())
 			1
 		}
 	}

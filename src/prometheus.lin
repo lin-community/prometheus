@@ -155,7 +155,7 @@ pub fun FormatFloat(v: F64) -> String {
 	if v != v { return "NaN" }
 	if v - v != 0.0 { return if v > 0.0 { "+Inf" } else { "-Inf" } }
 	if v == 0.0 { return "0" }
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(24)
 	sb.AppendF64(v)
 	sb.Build()
 }
@@ -224,7 +224,7 @@ pub fun EscapeLabelValue(v: String) -> String {
 		i += 1
 	}
 	if !needsEscape { return v }
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(v.Len() * 2)
 	var j = 0
 	for j < v.Len() {
 		let b = v.ByteAt(j)
@@ -255,7 +255,7 @@ pub fun EscapeHelp(v: String) -> String {
 		i += 1
 	}
 	if !needsEscape { return v }
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(v.Len() * 2)
 	var j = 0
 	for j < v.Len() {
 		let b = v.ByteAt(j)
@@ -574,7 +574,7 @@ fun AppendEscapedLabelValue(sb: StringBuilder, v: String) {
 		let b = v.ByteAt(i)
 		if b == b'\\' || b == b'"' || b == b'\n' {
 			if i > runStart {
-				sb.Append(v.Slice(runStart, i))
+				sb.Append(v[runStart..i])
 			}
 			if b == b'\\' {
 				sb.Append("\\\\")
@@ -588,7 +588,7 @@ fun AppendEscapedLabelValue(sb: StringBuilder, v: String) {
 		i += 1
 	}
 	if runStart < n {
-		sb.Append(v.Slice(runStart, n))
+		sb.Append(v[runStart..n])
 	}
 }
 
@@ -600,7 +600,7 @@ fun AppendEscapedHelp(sb: StringBuilder, v: String) {
 		let b = v.ByteAt(i)
 		if b == b'\\' || b == b'\n' {
 			if i > runStart {
-				sb.Append(v.Slice(runStart, i))
+				sb.Append(v[runStart..i])
 			}
 			if b == b'\\' {
 				sb.Append("\\\\")
@@ -612,7 +612,7 @@ fun AppendEscapedHelp(sb: StringBuilder, v: String) {
 		i += 1
 	}
 	if runStart < n {
-		sb.Append(v.Slice(runStart, n))
+		sb.Append(v[runStart..n])
 	}
 }
 
@@ -686,13 +686,6 @@ fun AppendMergedLabelPairsBody(sb: StringBuilder, constPairs: List[LabelPair], v
 		first = false
 		AppendLabelPairBody(sb, p)
 	}
-}
-
-fun FormatLabelPairsBody(pairs: List[LabelPair]) -> String {
-	if pairs.Len() == 0 { return "" }
-	let sb = StringBuilder.New()
-	AppendMergedLabelPairsBody(sb, pairs, [])
-	sb.Build()
 }
 
 fun AppendMetricHeader(sb: StringBuilder, name: String, help: String, typeName: String) {
@@ -958,22 +951,45 @@ fun SortCounterRows(var rows: List[CounterRenderRow], constPairs: List[LabelPair
 	}
 }
 
+fun EstimateLabelsBytes(pairs: List[LabelPair]) -> I64 {
+	var total = 0
+	var i = 0
+	for i < pairs.Len() {
+		let p = pairs[i]
+		total += p.key.Len() + p.value.Len() * 2 + 8
+		i += 1
+	}
+	total
+}
+
+fun ReserveRenderCapacity(out: StringBuilder, estimated: I64) {
+	if estimated > 0 {
+		out.Reserve(estimated)
+	}
+}
+
 fun RenderCounterToBuilder(counter: Counter, sb: StringBuilder) {
 	counter.mu.With((st) => {
 		var out = sb
-		AppendMetricHeader(out, st.name, st.help, "counter")
 		let constPairs = st.constPairs
+		let headerBytes = st.name.Len() * 2 + st.help.Len() * 2 + EstimateLabelsBytes(constPairs) + 64
 		if st.series.Len() == 0 {
+			ReserveRenderCapacity(out, headerBytes + st.name.Len() + 64)
+			AppendMetricHeader(out, st.name, st.help, "counter")
 			let emptyPairs: List[LabelPair] = []
 			AppendSampleLineF64(out, st.name, constPairs, emptyPairs, 0.0)
 		} else {
 			var rows = List[CounterRenderRow].WithCapacity(st.series.Len())
+			var estimate = headerBytes
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
+				estimate += st.name.Len() + EstimateLabelsBytes(s.pairs) + 64
 				rows.Push(CounterRenderRow{ pairs: s.pairs; val: s.val })
 				i += 1
 			}
+			ReserveRenderCapacity(out, estimate)
+			AppendMetricHeader(out, st.name, st.help, "counter")
 			SortCounterRows(var rows, constPairs)
 			var r = 0
 			for r < rows.Len() {
@@ -1424,19 +1440,25 @@ fun GaugeDeleteSeriesLocked(var st: GaugeInner, seriesKey: String) -> Bool {
 fun RenderGaugeToBuilder(gauge: Gauge, sb: StringBuilder) {
 	gauge.mu.With((st) => {
 		var out = sb
-		AppendMetricHeader(out, st.name, st.help, "gauge")
 		let constPairs = st.constPairs
+		let headerBytes = st.name.Len() * 2 + st.help.Len() * 2 + EstimateLabelsBytes(constPairs) + 64
 		if st.series.Len() == 0 {
+			ReserveRenderCapacity(out, headerBytes + st.name.Len() + 64)
+			AppendMetricHeader(out, st.name, st.help, "gauge")
 			let emptyPairs: List[LabelPair] = []
 			AppendSampleLineF64(out, st.name, constPairs, emptyPairs, 0.0)
 		} else {
 			var rows = List[CounterRenderRow].WithCapacity(st.series.Len())
+			var estimate = headerBytes
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
+				estimate += st.name.Len() + EstimateLabelsBytes(s.pairs) + 64
 				rows.Push(CounterRenderRow{ pairs: s.pairs; val: s.val })
 				i += 1
 			}
+			ReserveRenderCapacity(out, estimate)
+			AppendMetricHeader(out, st.name, st.help, "gauge")
 			SortCounterRows(var rows, constPairs)
 			var r = 0
 			for r < rows.Len() {
@@ -2045,10 +2067,14 @@ fun SortHistogramRows(var rows: List[HistogramRenderRow], constPairs: List[Label
 fun RenderHistogramToBuilder(histogram: Histogram, sb: StringBuilder) {
 	histogram.mu.With((st) => {
 		var out = sb
-		AppendMetricHeader(out, st.name, st.help, "histogram")
 		let constPairs = st.constPairs
 		let bLen = st.bounds.Len()
+		let linesPerSeries = bLen + 3
+		let constBytes = EstimateLabelsBytes(constPairs)
+		let headerBytes = st.name.Len() * 2 + st.help.Len() * 2 + constBytes * linesPerSeries + 96
 		if st.series.Len() == 0 {
+			ReserveRenderCapacity(out, headerBytes + (st.name.Len() + 80) * linesPerSeries)
+			AppendMetricHeader(out, st.name, st.help, "histogram")
 			let emptyPairs: List[LabelPair] = []
 			var bi = 0
 			for bi < bLen {
@@ -2060,9 +2086,11 @@ fun RenderHistogramToBuilder(histogram: Histogram, sb: StringBuilder) {
 			AppendSampleLinePlainI64(out, st.name, "_count", constPairs, emptyPairs, 0)
 		} else {
 			var rows = List[HistogramRenderRow].WithCapacity(st.series.Len())
+			var estimate = headerBytes
 			var i = 0
 			for i < st.series.Len() {
 				let s = st.series[i]
+				estimate += (st.name.Len() + EstimateLabelsBytes(s.pairs) + 80) * linesPerSeries
 				rows.Push(HistogramRenderRow{
 					pairs: s.pairs
 					bucketCounts: s.bucketCounts
@@ -2071,6 +2099,8 @@ fun RenderHistogramToBuilder(histogram: Histogram, sb: StringBuilder) {
 				})
 				i += 1
 			}
+			ReserveRenderCapacity(out, estimate)
+			AppendMetricHeader(out, st.name, st.help, "histogram")
 			SortHistogramRows(var rows, constPairs)
 			var r = 0
 			for r < rows.Len() {
@@ -2584,25 +2614,6 @@ fun NextSummaryBound(state: I64, bound: I64) -> I64 {
 	(remixed % n) as I64
 }
 
-fun ComputeSeriesQuantiles(sortedSamples: List[F64], quantiles: List[F64]) -> List[F64] {
-	let out = List[F64].WithCapacity(quantiles.Len())
-	if quantiles.Len() == 0 { return out }
-	if sortedSamples.Len() == 0 {
-		var qi = 0
-		for qi < quantiles.Len() {
-			out.Push(NaN())
-			qi += 1
-		}
-		return out
-	}
-	var qi = 0
-	for qi < quantiles.Len() {
-		out.Push(ComputeSortedQuantile(sortedSamples, quantiles[qi]))
-		qi += 1
-	}
-	out
-}
-
 fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs: List[LabelPair], hasObs: Bool, v: F64) -> Bool {
 	var idxMap = st.indexByKey
 	var list = st.series
@@ -2715,10 +2726,14 @@ fun RenderSummaryToBuilder(summary: Summary, sb: StringBuilder) {
 	summary.mu.With((st) => {
 		var cur = *st
 		var out = sb
-		AppendMetricHeader(out, cur.name, cur.help, "summary")
 		let constPairs = cur.constPairs
 		let qLen = cur.quantiles.Len()
+		let linesPerSeries = qLen + 2
+		let constBytes = EstimateLabelsBytes(constPairs)
+		let headerBytes = cur.name.Len() * 2 + cur.help.Len() * 2 + constBytes * linesPerSeries + 96
 		if cur.series.Len() == 0 {
+			ReserveRenderCapacity(out, headerBytes + (cur.name.Len() + 96) * linesPerSeries)
+			AppendMetricHeader(out, cur.name, cur.help, "summary")
 			let emptyPairs: List[LabelPair] = []
 			var qi = 0
 			for qi < qLen {
@@ -2729,11 +2744,13 @@ fun RenderSummaryToBuilder(summary: Summary, sb: StringBuilder) {
 			AppendSampleLinePlainI64(out, cur.name, "_count", constPairs, emptyPairs, 0)
 		} else {
 			var rows = List[SummaryRenderRow].WithCapacity(cur.series.Len())
+			var estimate = headerBytes
 			var i = 0
 			for i < cur.series.Len() {
 				var s = cur.series[i]
 				let sorted = EnsureSummarySorted(var s)
 				cur.series.Set(i, s)
+				estimate += (cur.name.Len() + EstimateLabelsBytes(s.pairs) + 96) * linesPerSeries
 				rows.Push(SummaryRenderRow{
 					pairs: s.pairs
 					sortedSamples: sorted
@@ -2742,6 +2759,8 @@ fun RenderSummaryToBuilder(summary: Summary, sb: StringBuilder) {
 				})
 				i += 1
 			}
+			ReserveRenderCapacity(out, estimate)
+			AppendMetricHeader(out, cur.name, cur.help, "summary")
 			SortSummaryRows(var rows, constPairs)
 			var r = 0
 			for r < rows.Len() {
@@ -3284,7 +3303,7 @@ struct RegistryInner {
 /// Concurrency-safe Prometheus metric registry and `std.http` text `0.0.4` exporter.
 ///
 /// Backed by `Mutex`, so `Registry` and all registered metric handles (`Counter`, `Gauge`,
-/// `Histogram`, `Summary`) can be safely shared by value across concurrent `std.http.Serve` tasks.
+/// `Histogram`, `Summary`) can be safely shared by value across concurrent `http.Server.Serve` tasks.
 pub struct Registry {
 	mu: Mutex[RegistryInner]
 }
@@ -3317,7 +3336,18 @@ fun NormalizeHttpMethod(raw: String) -> String {
 			break
 		}
 	}
-	let sb = StringBuilder.New()
+	var needsUpper = false
+	var k = a
+	for k < b {
+		let c = raw.ByteAt(k)
+		if c >= b'a' && c <= b'z' {
+			needsUpper = true
+			break
+		}
+		k += 1
+	}
+	if a == 0 && b == raw.Len() && !needsUpper { return raw }
+	let sb = StringBuilder.WithCapacity(b - a)
 	var i = a
 	for i < b {
 		let c = raw.ByteAt(i)
@@ -3732,7 +3762,7 @@ def Registry {
 		resp
 	}
 
-	/// Returns a closure `(http.Request) -> http.Response` suitable for passing directly to `std.http.Serve` or `std.http.ServeOne`.
+	/// Returns a closure `(http.Request) -> http.Response` suitable for passing directly to `http.Server.Serve` or `http.Server.ServeOne`.
 
 	pub fun Handler(self) -> (http.Request) -> http.Response {
 		let reg = self

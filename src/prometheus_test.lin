@@ -1,7 +1,10 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.http
+import std.io
+import std.net
 import std.testing
+import std.time
 
 fun MakeReq(method: String, path: String) -> http.Request {
 	http.Request{
@@ -685,16 +688,22 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	let parsedReq = match http.ParseRequest(rawGet) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let resp = reg.HandleMetrics(parsedReq)
-	let wireResp = resp.FormatWithBody(parsedReq.method != "HEAD")
+	let wireResp = match resp.FormatWithBody(parsedReq.method != "HEAD", false) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
 	let parsedResp = match http.ParseResponse(wireResp) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1816,6 +1825,116 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let msRender = ms.Render()
 	t.Assert(!msRender.Contains("id=\"b\""), "middle-deleted summary series must not render")
 	t.Assert(msRender.Contains("id=\"a\"") && msRender.Contains("id=\"c\"") && msRender.Contains("id=\"d\""), "surviving summary series must render")
+}
+
+@Test
+fun TestEmptyBoundariesAndStrictHttpParseNoTrim(t: ^testing.Test) {
+	let emptyReg = Registry.New()
+	t.Equal(emptyReg.MetricCount(), 0)
+	t.Equal(emptyReg.Render(), "")
+
+	// Empty registry still exports a valid zero-length HTTP response with headers.
+	let getResp = emptyReg.HandleMetrics(MakeReq("GET", "/metrics"))
+	t.Equal(getResp.status, 200)
+	t.Equal(getResp.body, "")
+	t.Equal(getResp.headers.GetOr("Content-Type", ""), CONTENT_TYPE)
+	t.Equal(getResp.headers.GetOr("Content-Length", ""), "0")
+	let headResp = emptyReg.HandleMetrics(MakeReq("HEAD", "/metrics"))
+	t.Equal(headResp.status, 200)
+	t.Equal(headResp.body, "")
+	t.Equal(headResp.headers.GetOr("Content-Length", ""), "0")
+
+	// std.http request parsing does not silently trim a malformed request line/method.
+	let badLeadingSpace = match http.ParseRequest(" GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badLeadingSpace, "request line with leading whitespace must be rejected")
+	let badTrailingMethodSpace = match http.ParseRequest("GET  /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n") {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Assert(badTrailingMethodSpace, "malformed request separators must be rejected")
+	let emptyRegistryBody = match emptyReg.Response().FormatWithBody(true, false) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(emptyRegistryBody.StartsWith("HTTP/1.1 200 OK"), "unexpected status line")
+	t.Assert(emptyRegistryBody.Contains("Content-Length: 0\r\n"), "expected zero content length")
+	t.Assert(emptyRegistryBody.EndsWith("\r\n\r\n"), "expected empty body")
+}
+
+@Test
+fun TestStdHttpV2BindServeOneExporterEndpoint(t: ^testing.Test) {
+	let reg = Registry.New()
+	let c = match reg.Counter("http_requests_total", "Total HTTP requests") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	c.Inc()
+	c.Inc()
+	c.Inc()
+
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var srv = match http.Server.Bind(addr, http.ServerOptions{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Server.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	let bound = srv.LocalAddr()
+	t.Assert(bound.port != 0u16, "expected ephemeral loopback port")
+	let handler = reg.Handler()
+	let serverTask = spawn {
+		_ = srv.ServeOne(handler)
+	}
+	var conn = match net.TcpStream.Connect(bound) {
+		.Ok(v) => v
+		.Err(e) => {
+			srv.Close()
+			_ = serverTask.Join()
+			t.Fail("loopback connect failed: " + e.ToString())
+			return
+		}
+	}
+	let rawReq = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	match io.WriteAll[net.TcpStream](var conn, rawReq.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			conn.Close()
+			srv.Close()
+			_ = serverTask.Join()
+			t.Fail("loopback write failed: " + e.ToString())
+			return
+		}
+	}
+	let rawResp = match io.ReadAll[net.TcpStream](var conn) {
+		.Ok(bytes) => String.FromBytes(bytes.AsSlice())
+		.Err(e) => {
+			conn.Close()
+			srv.Close()
+			_ = serverTask.Join()
+			t.Fail("loopback read failed: " + e.ToString())
+			return
+		}
+	}
+	conn.Close()
+	let closeStart = time.NowNanos()
+	srv.Close()
+	let closeNanos = time.ElapsedNanos(closeStart)
+	_ = serverTask.Join()
+	t.Assert(closeNanos < 500 * 1000 * 1000, "graceful Close exceeded 500ms: " + I64ToString(closeNanos))
+	t.Assert(rawResp.StartsWith("HTTP/1.1 200 OK"), "unexpected status line: " + rawResp)
+	t.Assert(rawResp.Contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"), "missing content type")
+	t.Assert(rawResp.EndsWith("\r\n\r\n# HELP http_requests_total Total HTTP requests\n# TYPE http_requests_total counter\nhttp_requests_total 3\n"), "unexpected metrics body: " + rawResp)
+	t.Equal(srv.LocalAddr().ToString(), bound.ToString())
 }
 
 fun FindSubstr(hay: String, needle: String) -> I64 {
