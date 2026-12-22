@@ -36,7 +36,7 @@ Covers the labeled handle hot path (`WithLabels`), raw `*With`, `LabelSet` (`*Wi
 
 ```toml
 [dependencies]
-"lin-community/prometheus" = "0.1.0"
+"lin-community/prometheus" = "0.1.5"
 ```
 
 ```bash
