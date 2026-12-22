@@ -678,16 +678,22 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	let parsedReq = match http.ParseRequest(rawGet) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let resp = reg.HandleMetrics(parsedReq)
-	let wireResp = resp.FormatWithBody(parsedReq.method != "HEAD")
+	let wireResp = match resp.FormatWithBody(parsedReq.method != "HEAD", false) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
 	let parsedResp = match http.ParseResponse(wireResp) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
