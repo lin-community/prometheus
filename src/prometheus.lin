@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_SERIES: I64 = 10000
 const MAX_SERIES_POSITIVE_ERR: String = "prometheus: max series must be positive"
 
 fun SeriesLimitError(maxSeries: I64) -> String {
-	"prometheus: series cardinality limit exceeded (max " + I64ToString(maxSeries) + ")"
+	"prometheus: series cardinality limit exceeded (max " + maxSeries.ToString() + ")"
 }
 
 fun ValidateMaxSeries(maxSeries: I64) -> Unit ! String {
@@ -3738,7 +3738,7 @@ def Registry {
 		let body = self.Render()
 		let hdrs: Map[String, String] = [:]
 		hdrs.Set("Content-Type", CONTENT_TYPE)
-		hdrs.Set("Content-Length", I64ToString(body.Len()))
+		hdrs.Set("Content-Length", body.Len().ToString())
 		http.Response{
 			status: 200
 			statusText: "OK"

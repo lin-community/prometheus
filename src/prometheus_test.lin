@@ -464,13 +464,13 @@ fun TestHttpExporterAndConcurrentUpdates(t: ^testing.Test) {
 	t.Equal(getResp.headers.GetOr("Content-Type", ""), CONTENT_TYPE)
 	let expectedBody = "# HELP worker_hits_total Concurrent worker hits\n" + "# TYPE worker_hits_total counter\n" + "worker_hits_total 400\n" + "# HELP worker_latency_seconds Worker latency\n" + "# TYPE worker_latency_seconds histogram\n" + "worker_latency_seconds_bucket{le=\"0.01\"} 0\n" + "worker_latency_seconds_bucket{le=\"0.1\"} 400\n" + "worker_latency_seconds_bucket{le=\"+Inf\"} 400\n" + "worker_latency_seconds_sum 25\n" + "worker_latency_seconds_count 400\n"
 	t.Equal(getResp.body, expectedBody)
-	t.Equal(getResp.headers.GetOr("Content-Length", ""), I64ToString(expectedBody.Len()))
+	t.Equal(getResp.headers.GetOr("Content-Length", ""), expectedBody.Len().ToString())
 
 	// HEAD returns 200 OK with identical Content-Type & Content-Length and empty body
 	let headResp = reg.HandleMetrics(MakeReq("head", "/metrics"))
 	t.Equal(headResp.status, 200)
 	t.Equal(headResp.headers.GetOr("Content-Type", ""), CONTENT_TYPE)
-	t.Equal(headResp.headers.GetOr("Content-Length", ""), I64ToString(expectedBody.Len()))
+	t.Equal(headResp.headers.GetOr("Content-Length", ""), expectedBody.Len().ToString())
 	t.Equal(headResp.body, "")
 
 	// Non-GET/HEAD methods return 405 Method Not Allowed with Allow: GET, HEAD
@@ -981,8 +981,8 @@ fun TestSummaryReservoirRngUniformityAndLazySortedCache(t: ^testing.Test) {
 	}
 	var ri: I64 = 0
 	for ri < 8 {
-		t.Assert(counts[ri] > 700, "residue " + I64ToString(ri) + " under-sampled: " + I64ToString(counts[ri]))
-		t.Assert(counts[ri] < 1300, "residue " + I64ToString(ri) + " over-sampled: " + I64ToString(counts[ri]))
+		t.Assert(counts[ri] > 700, "residue " + ri.ToString() + " under-sampled: " + counts[ri].ToString())
+		t.Assert(counts[ri] < 1300, "residue " + ri.ToString() + " over-sampled: " + counts[ri].ToString())
 		ri += 1
 	}
 
@@ -1050,7 +1050,7 @@ fun TestLargeDeterministicOrderingAndHeapSort(t: ^testing.Test) {
 	var i = 0
 	for i < 40 {
 		let idx = i * 17 % 40
-		let key = if idx < 10 { "0" + I64ToString(idx) } else { I64ToString(idx) }
+		let key = if idx < 10 { "0" + idx.ToString() } else { idx.ToString() }
 		let labels: Map[String, String] = ["k": key]
 		t.Assert(!IsErrUnit(c.AddWith(labels, (idx + 1) as F64)))
 		t.Assert(!IsErrUnit(g.SetWith(labels, idx as F64)))
@@ -1062,8 +1062,8 @@ fun TestLargeDeterministicOrderingAndHeapSort(t: ^testing.Test) {
 	var prevPos = -1
 	var v = 0
 	for v < 40 {
-		let key = if v < 10 { "0" + I64ToString(v) } else { I64ToString(v) }
-		let needle = "heap_counter_total{k=\"" + key + "\"} " + I64ToString((v + 1) as I64)
+		let key = if v < 10 { "0" + v.ToString() } else { v.ToString() }
+		let needle = "heap_counter_total{k=\"" + key + "\"} " + ((v + 1) as I64).ToString()
 		let pos = FindSubstr(cLines, needle)
 		t.Assert(pos > prevPos)
 		prevPos = pos
@@ -1073,8 +1073,8 @@ fun TestLargeDeterministicOrderingAndHeapSort(t: ^testing.Test) {
 	prevPos = -1
 	var gi = 0
 	for gi < 40 {
-		let key = if gi < 10 { "0" + I64ToString(gi) } else { I64ToString(gi) }
-		let needle = "heap_gauge{k=\"" + key + "\"} " + I64ToString(gi)
+		let key = if gi < 10 { "0" + gi.ToString() } else { gi.ToString() }
+		let needle = "heap_gauge{k=\"" + key + "\"} " + gi.ToString()
 		let pos = FindSubstr(gLines, needle)
 		t.Assert(pos > prevPos)
 		prevPos = pos
@@ -1210,7 +1210,7 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 fun LargeTestLabelValue(idx: I64) -> String {
 	if idx == 3 { return "q\"b\\c\n" }
 	if idx == 7 { return "" }
-	"val_" + I64ToString(idx)
+	"val_" + idx.ToString()
 }
 
 fun LargeTestLabels(idx: I64) -> Map[String, String] {
@@ -1230,8 +1230,8 @@ fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! String {
 	var jj = 0
 	for jj < 6 {
 		let j = if reverse { 5 - jj } else { jj }
-		let help = if j % 3 == 0 { "Counter family " + I64ToString(j) } else { "" }
-		let c = try reg.Counter("counter_" + I64ToString(j) + "_total", help)
+		let help = if j % 3 == 0 { "Counter family " + j.ToString() } else { "" }
+		let c = try reg.Counter("counter_" + j.ToString() + "_total", help)
 		var i = 0
 		for i < 28 {
 			let idx = LargeTestSeriesIndex(i, reverse)
@@ -1243,8 +1243,8 @@ fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! String {
 	jj = 0
 	for jj < 5 {
 		let j = if reverse { 4 - jj } else { jj }
-		let help = if j % 2 == 0 { "Gauge family " + I64ToString(j) } else { "" }
-		let g = try reg.Gauge("gauge_" + I64ToString(j), help)
+		let help = if j % 2 == 0 { "Gauge family " + j.ToString() } else { "" }
+		let g = try reg.Gauge("gauge_" + j.ToString(), help)
 		var i = 0
 		for i < 28 {
 			let idx = LargeTestSeriesIndex(i, reverse)
@@ -1265,8 +1265,8 @@ fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! String {
 	jj = 0
 	for jj < 4 {
 		let j = if reverse { 3 - jj } else { jj }
-		let help = if j % 2 == 0 { "Histogram family " + I64ToString(j) } else { "" }
-		let h = try reg.Histogram("histogram_" + I64ToString(j) + "_seconds", help, [0.1, 0.5, 1.0])
+		let help = if j % 2 == 0 { "Histogram family " + j.ToString() } else { "" }
+		let h = try reg.Histogram("histogram_" + j.ToString() + "_seconds", help, [0.1, 0.5, 1.0])
 		var i = 0
 		for i < 28 {
 			let idx = LargeTestSeriesIndex(i, reverse)
@@ -1278,8 +1278,8 @@ fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! String {
 	jj = 0
 	for jj < 3 {
 		let j = if reverse { 2 - jj } else { jj }
-		let help = if j != 1 { "Summary family " + I64ToString(j) } else { "" }
-		let name = if j == 0 { "a_summary_0_seconds" } else { "summary_" + I64ToString(j) + "_seconds" }
+		let help = if j != 1 { "Summary family " + j.ToString() } else { "" }
+		let name = if j == 0 { "a_summary_0_seconds" } else { "summary_" + j.ToString() + "_seconds" }
 		let s = try reg.Summary(name, help, [0.5, 0.9])
 		var i = 0
 		for i < 28 {
@@ -1341,23 +1341,23 @@ fun TestLargeRegistryRenderDeterministicAndEscaped(t: ^testing.Test) {
 		}
 		ci += 1
 	}
-	t.Assert(newlines == 1343, "unexpected line count: " + I64ToString(newlines))
+	t.Assert(newlines == 1343, "unexpected line count: " + newlines.ToString())
 
 	// Deterministic lexicographical family order across metric types and registration order.
 	var names = List[String].WithCapacity(18)
 	var j = 0
 	for j < 6 {
-		names.Push("mega_app_counter_" + I64ToString(j) + "_total")
+		names.Push("mega_app_counter_" + j.ToString() + "_total")
 		j += 1
 	}
 	var gi = 0
 	for gi < 5 {
-		names.Push("mega_app_gauge_" + I64ToString(gi))
+		names.Push("mega_app_gauge_" + gi.ToString())
 		gi += 1
 	}
 	var hi = 0
 	for hi < 4 {
-		names.Push("mega_app_histogram_" + I64ToString(hi) + "_seconds")
+		names.Push("mega_app_histogram_" + hi.ToString() + "_seconds")
 		hi += 1
 	}
 	names.Push("mega_app_a_summary_0_seconds")
@@ -1368,7 +1368,7 @@ fun TestLargeRegistryRenderDeterministicAndEscaped(t: ^testing.Test) {
 	var ni = 0
 	for ni < names.Len() {
 		let pos = FindSubstr(outA, "# TYPE " + names[ni] + " ")
-		t.Assert(pos > prevPos, "bad order for " + names[ni] + " pos=" + I64ToString(pos) + " prev=" + I64ToString(prevPos))
+		t.Assert(pos > prevPos, "bad order for " + names[ni] + " pos=" + pos.ToString() + " prev=" + prevPos.ToString())
 		prevPos = pos
 		ni += 1
 	}
@@ -1930,7 +1930,7 @@ fun TestStdHttpV2BindServeOneExporterEndpoint(t: ^testing.Test) {
 	srv.Close()
 	let closeNanos = time.ElapsedNanos(closeStart)
 	_ = serverTask.Join()
-	t.Assert(closeNanos < 500 * 1000 * 1000, "graceful Close exceeded 500ms: " + I64ToString(closeNanos))
+	t.Assert(closeNanos < 500 * 1000 * 1000, "graceful Close exceeded 500ms: " + closeNanos.ToString())
 	t.Assert(rawResp.StartsWith("HTTP/1.1 200 OK"), "unexpected status line: " + rawResp)
 	t.Assert(rawResp.Contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"), "missing content type")
 	t.Assert(rawResp.EndsWith("\r\n\r\n# HELP http_requests_total Total HTTP requests\n# TYPE http_requests_total counter\nhttp_requests_total 3\n"), "unexpected metrics body: " + rawResp)

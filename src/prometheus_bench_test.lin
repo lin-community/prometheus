@@ -101,7 +101,7 @@ fun BenchRegistryRender(b: ^testing.Bench) {
 	}
 	var i = 0
 	for i < 16 {
-		let labels: Map[String, String] = ["route": "/api/v1/items/" + I64ToString(i), "status": "200"]
+		let labels: Map[String, String] = ["route": "/api/v1/items/" + i.ToString(), "status": "200"]
 		_ = c.AddWith(labels, (i + 1) as F64)
 		_ = g.SetWith(labels, i as F64)
 		_ = h.ObserveWith(labels, 0.0625)
