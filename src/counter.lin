@@ -1,0 +1,502 @@
+import core.math
+
+import std.http
+
+def Gauge {
+	/// Creates a standalone `Gauge` after validating `name`.
+	pub fun New(name: String, help: String) -> Gauge ! String {
+		let emptyConst: Map[String, String] = [:]
+		Gauge.NewWithConstAndMaxSeries(name, help, emptyConst, DEFAULT_MAX_SERIES)
+	}
+
+	/// Creates a standalone `Gauge` with an explicit maximum series cardinality.
+	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Gauge ! String {
+		let emptyConst: Map[String, String] = [:]
+		Gauge.NewWithConstAndMaxSeries(name, help, emptyConst, maxSeries)
+	}
+
+	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Gauge ! String {
+		Gauge.NewWithConstAndMaxSeries(name, help, constLabels, DEFAULT_MAX_SERIES)
+	}
+
+	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Gauge ! String {
+		_ = try ValidateMetricName(name)
+		_ = try ValidateMaxSeries(maxSeries)
+		let cloned = CloneMap(constLabels)
+		.Ok(Gauge{
+			mu: Mutex[GaugeInner].New(GaugeInner{
+				name: name
+				help: help
+				constLabels: cloned
+				constPairs: CanonicalLabelPairs(cloned)
+				indexByKey: [:]
+				series: []
+				maxSeries: maxSeries
+			})
+		})
+	}
+
+	/// Returns the metric name.
+
+	pub fun Name(self) -> String {
+		let out = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			out.val = st.name
+		})
+		out.val
+	}
+
+	/// Returns the `# HELP` description text.
+
+	pub fun Help(self) -> String {
+		let out = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			out.val = st.help
+		})
+		out.val
+	}
+
+	/// Configures the maximum number of distinct series retained by this gauge and returns it.
+	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Gauge ! String {
+		_ = try ValidateMaxSeries(maxSeries)
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxSeries = maxSeries
+			*st = cur
+		})
+		.Ok(self)
+	}
+
+	/// Returns the configured maximum number of series for this gauge.
+	pub fun MaxSeries(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSeries
+		})
+		out.val
+	}
+
+	/// Returns the current number of series stored in this gauge.
+	pub fun SeriesCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.series.Len()
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by `labels`, freeing its cardinality slot.
+	/// Returns `true` if a matching series existed and was removed.
+	pub fun DeleteLabelValues(self, labels: Map[String, String]) -> Bool {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if GaugeDeleteSeriesLocked(var cur, key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
+	pub fun DeleteLabelValuesSet(self, labels: LabelSet) -> Bool {
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if GaugeDeleteSeriesLocked(var cur, labels.key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Sets the unlabeled gauge value to `val`.
+
+	pub fun Set(self, val: F64) {
+		self.mu.With((st) => {
+			var cur = *st
+			let emptyPairs: List[LabelPair] = []
+			_ = GaugeUpdateSeriesLocked(var cur, "", emptyPairs, true, val)
+			*st = cur
+		})
+	}
+
+	/// Increments the unlabeled gauge value by `1`.
+
+	pub fun Inc(self) {
+		self.Add(1.0)
+	}
+
+	/// Decrements the unlabeled gauge value by `1`.
+
+	pub fun Dec(self) {
+		self.Add(-1.0)
+	}
+
+	/// Adds `delta` (positive or negative) to the unlabeled gauge value.
+
+	pub fun Add(self, delta: F64) {
+		self.mu.With((st) => {
+			var cur = *st
+			let emptyPairs: List[LabelPair] = []
+			_ = GaugeUpdateSeriesLocked(var cur, "", emptyPairs, false, delta)
+			*st = cur
+		})
+	}
+
+	/// Subtracts `delta` from the unlabeled gauge value.
+
+	pub fun Sub(self, delta: F64) {
+		self.Add(-delta)
+	}
+
+	/// Returns the current value of the unlabeled gauge series (`0` if untouched).
+
+	pub fun Get(self) -> F64 {
+		let out = box F64Slot{ val: 0.0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get("") {
+				out.val = st.series[idx].val
+			}
+		})
+		out.val
+	}
+
+	fun ApplyLabeled(self, labels: Map[String, String], isSet: Bool, arg: F64) -> Unit ! String {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelsForKind(labels, KIND_GAUGE, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !GaugeUpdateSeriesLocked(var cur, key, pairs, isSet, arg) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(.())
+	}
+
+	fun ApplyLabeledSet(self, labels: LabelSet, isSet: Bool, arg: F64) -> Unit ! String {
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelSetForKind(labels.labels, KIND_GAUGE, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, isSet, arg) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(.())
+	}
+
+	/// Sets the gauge series identified by `labels` to `val`.
+
+	pub fun SetWith(self, labels: Map[String, String], val: F64) -> Unit ! String {
+		self.ApplyLabeled(labels, true, val)
+	}
+
+	/// Increments the gauge series identified by `labels` by `1`.
+
+	pub fun IncWith(self, labels: Map[String, String]) -> Unit ! String {
+		self.ApplyLabeled(labels, false, 1.0)
+	}
+
+	/// Decrements the gauge series identified by `labels` by `1`.
+
+	pub fun DecWith(self, labels: Map[String, String]) -> Unit ! String {
+		self.ApplyLabeled(labels, false, -1.0)
+	}
+
+	/// Adds `delta` to the gauge series identified by `labels`.
+
+	pub fun AddWith(self, labels: Map[String, String], delta: F64) -> Unit ! String {
+		self.ApplyLabeled(labels, false, delta)
+	}
+
+	/// Subtracts `delta` from the gauge series identified by `labels`.
+
+	pub fun SubWith(self, labels: Map[String, String], delta: F64) -> Unit ! String {
+		self.ApplyLabeled(labels, false, -delta)
+	}
+
+	/// Returns the current value of the gauge series identified by `labels` (`0` if untouched).
+
+	pub fun GetWith(self, labels: Map[String, String]) -> F64 {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box F64Slot{ val: 0.0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(key) {
+				out.val = st.series[idx].val
+			}
+		})
+		out.val
+	}
+
+	/// Sets the gauge series identified by a pre-validated `LabelSet` to `val`.
+
+	pub fun SetWithSet(self, labels: LabelSet, val: F64) -> Unit ! String {
+		self.ApplyLabeledSet(labels, true, val)
+	}
+
+	/// Increments the gauge series identified by a pre-validated `LabelSet` by `1`.
+
+	pub fun IncWithSet(self, labels: LabelSet) -> Unit ! String {
+		self.ApplyLabeledSet(labels, false, 1.0)
+	}
+
+	/// Decrements the gauge series identified by a pre-validated `LabelSet` by `1`.
+
+	pub fun DecWithSet(self, labels: LabelSet) -> Unit ! String {
+		self.ApplyLabeledSet(labels, false, -1.0)
+	}
+
+	/// Adds `delta` to the gauge series identified by a pre-validated `LabelSet`.
+
+	pub fun AddWithSet(self, labels: LabelSet, delta: F64) -> Unit ! String {
+		self.ApplyLabeledSet(labels, false, delta)
+	}
+
+	/// Subtracts `delta` from the gauge series identified by a pre-validated `LabelSet`.
+
+	pub fun SubWithSet(self, labels: LabelSet, delta: F64) -> Unit ! String {
+		self.ApplyLabeledSet(labels, false, -delta)
+	}
+
+	/// Returns the current value of the gauge series identified by a pre-validated `LabelSet`.
+
+	pub fun GetWithSet(self, labels: LabelSet) -> F64 {
+		let out = box F64Slot{ val: 0.0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(labels.key) {
+				out.val = st.series[idx].val
+			}
+		})
+		out.val
+	}
+
+	/// Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledGauge`.
+
+	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledGauge ! String {
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelSetForKind(labels.labels, KIND_GAUGE, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(LabeledGauge{ gauge: self; seriesKey: labels.key; pairs: labels.pairs })
+	}
+
+	/// Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledGauge` handle.
+
+	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledGauge ! String {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelsForKind(labels, KIND_GAUGE, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !GaugeUpdateSeriesLocked(var cur, key, pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(LabeledGauge{ gauge: self; seriesKey: key; pairs: pairs })
+	}
+
+	/// Clears all recorded series in this gauge.
+
+	pub fun Reset(self) {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.indexByKey = [:]
+			cur.series = []
+			*st = cur
+		})
+	}
+
+	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
+		AttachConstLabelsShared[GaugeInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+			st.constLabels = merged
+			st.constPairs = CanonicalLabelPairs(merged)
+		}, "", "")
+	}
+
+	/// Renders this gauge family in Prometheus `0.0.4` text exposition format.
+
+	pub fun Render(self) -> String {
+		let sb = StringBuilder.New()
+		RenderGaugeToBuilder(self, sb)
+		sb.Build()
+	}
+}
+
+def LabeledGauge {
+	/// Sets this bound gauge series to `val`.
+	pub fun Set(self, val: F64) {
+		self.gauge.mu.With((st) => {
+			var cur = *st
+			_ = GaugeUpdateSeriesLocked(var cur, self.seriesKey, self.pairs, true, val)
+			*st = cur
+		})
+	}
+
+	/// Increments this bound gauge series by `1`.
+
+	pub fun Inc(self) {
+		self.Add(1.0)
+	}
+
+	/// Decrements this bound gauge series by `1`.
+
+	pub fun Dec(self) {
+		self.Add(-1.0)
+	}
+
+	/// Adds `delta` to this bound gauge series.
+
+	pub fun Add(self, delta: F64) {
+		self.gauge.mu.With((st) => {
+			var cur = *st
+			_ = GaugeUpdateSeriesLocked(var cur, self.seriesKey, self.pairs, false, delta)
+			*st = cur
+		})
+	}
+
+	/// Subtracts `delta` from this bound gauge series.
+
+	pub fun Sub(self, delta: F64) {
+		self.Add(-delta)
+	}
+
+	/// Returns the current value of this bound gauge series.
+
+	pub fun Get(self) -> F64 {
+		let out = box F64Slot{ val: 0.0 }
+		self.gauge.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(self.seriesKey) {
+				out.val = st.series[idx].val
+			}
+		})
+		out.val
+	}
+}
+
+// ============================================================================
+// Histogram
+// ============================================================================
+
+struct HistogramSeries {
+	pairs: List[LabelPair]
+	bucketCounts: List[I64]
+	sum: F64
+	count: I64
+}
+
+struct HistogramRenderRow {
+	pairs: List[LabelPair]
+	bucketCounts: List[I64]
+	sum: F64
+	count: I64
+}
+
+struct HistogramInner {
+	name: String
+	help: String
+	bounds: List[F64]
+	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
+	indexByKey: Map[String, I64]
+	series: List[HistogramSeries]
+	maxSeries: I64
+}
+
+/// Cumulative Prometheus `histogram` metric with sorted deduplicated upper bounds and automatic `+Inf` bucket.
+pub struct Histogram {
+	mu: Mutex[HistogramInner]
+}
+
+/// Pre-validated labeled handle bound to a specific label set of a `Histogram`.
+pub struct LabeledHistogram {
+	histogram: Histogram
+	seriesKey: String
+	pairs: List[LabelPair]
+}
+
+fun NormalizeHistogramBounds(rawBounds: List[F64]) -> List[F64] ! String {
+	var finite = List[F64].WithCapacity(rawBounds.Len())
+	var i = 0
+	for i < rawBounds.Len() {
+		let b = rawBounds[i]
+		if IsNaN(b) || IsNegInf(b) {
+			return .Err("prometheus: histogram bucket bound must not be NaN or -Inf")
+		}
+		// +Inf is always emitted automatically as the final cumulative bucket.
+		if !IsPosInf(b) {
+			let norm = if b == 0.0 { 0.0 } else { b }
+			finite.Push(norm)
+		}
+		i += 1
+	}
+	SortF64List(var finite)
+	let dedup = List[F64].WithCapacity(finite.Len())
+	var j = 0
+	for j < finite.Len() {
+		if j == 0 || finite[j] != finite[j - 1] {
+			dedup.Push(finite[j])
+		}
+		j += 1
+	}
+	.Ok(dedup)
+}
+
+fun ZeroI64List(n: I64) -> List[I64] {
+	let out = List[I64].WithCapacity(n)
+	var i = 0
+	for i < n {
+		out.Push(0)
+		i += 1
+	}
+	out
+}

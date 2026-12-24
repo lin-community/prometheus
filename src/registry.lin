@@ -1,0 +1,456 @@
+import core.math
+
+import std.http
+
+fun NormalizeHttpMethod(raw: String) -> String {
+	var a = 0
+	var b = raw.Len()
+	for a < b {
+		let c = raw.ByteAt(a)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			a += 1
+		} else {
+			break
+		}
+	}
+	for b > a {
+		let c = raw.ByteAt(b - 1)
+		if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+			b -= 1
+		} else {
+			break
+		}
+	}
+	var needsUpper = false
+	var k = a
+	for k < b {
+		let c = raw.ByteAt(k)
+		if c >= b'a' && c <= b'z' {
+			needsUpper = true
+			break
+		}
+		k += 1
+	}
+	if a == 0 && b == raw.Len() && !needsUpper { return raw }
+	let sb = StringBuilder.WithCapacity(b - a)
+	var i = a
+	for i < b {
+		let c = raw.ByteAt(i)
+		if c >= b'a' && c <= b'z' {
+			sb.AppendByte(c - 32)
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+def Registry {
+	/// Creates an empty `Registry` with no namespace prefix and no constant labels.
+	pub fun New() -> Registry {
+		Registry{
+			mu: Mutex[RegistryInner].New(RegistryInner{ namespace: ""; constLabels: [:]; entries: [:] })
+		}
+	}
+
+	fun PrepareConstLabels(self, metricName: String, reservedKey: String, reservedErr: String) -> Map[String, String] ! String {
+		let constCell = box StrMapSlot{ val: [:] }
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			if reservedKey.Len() > 0 && st.constLabels.Has(reservedKey) {
+				errCell.val = reservedErr
+			} else if st.entries.Has(metricName) {
+				errCell.val = "prometheus: metric \"" + metricName + "\" is already registered"
+			} else {
+				constCell.val = CloneMap(st.constLabels)
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(constCell.val)
+	}
+
+	fun InsertEntry(self, metricName: String, entry: MetricEntry) -> Unit ! String {
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			var entries = st.entries
+			if entries.Has(metricName) {
+				errCell.val = "prometheus: metric \"" + metricName + "\" is already registered"
+			} else {
+				entries.Set(metricName, entry)
+				var cur = *st
+				cur.entries = entries
+				*st = cur
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(.())
+	}
+
+	/// Creates a `Registry` that prefixes registered metric names with `namespace` (joined with `_`).
+
+	pub fun WithNamespace(namespace: String) -> Registry ! String {
+		let emptyConst: Map[String, String] = [:]
+		Registry.WithOptions(namespace, emptyConst)
+	}
+
+	/// Creates a `Registry` that attaches `constLabels` to every rendered metric series.
+
+	pub fun WithConstLabels(constLabels: Map[String, String]) -> Registry ! String {
+		Registry.WithOptions("", constLabels)
+	}
+
+	/// Creates a `Registry` with an optional metric `namespace` prefix and validated `constLabels`.
+
+	pub fun WithOptions(namespace: String, constLabels: Map[String, String]) -> Registry ! String {
+		if namespace.Len() > 0 {
+			_ = try ValidateMetricName(namespace)
+		}
+		for k, _ in constLabels {
+			_ = try ValidateLabelName(k)
+		}
+		.Ok(Registry{
+			mu: Mutex[RegistryInner].New(RegistryInner{
+				namespace: namespace
+				constLabels: CloneMap(constLabels)
+				entries: [:]
+			})
+		})
+	}
+
+	/// Returns the configured namespace prefix (`""` if none).
+
+	pub fun Namespace(self) -> String {
+		let out = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			out.val = st.namespace
+		})
+		out.val
+	}
+
+	/// Returns the number of registered metric families in this registry.
+
+	pub fun MetricCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.entries.Len()
+		})
+		out.val
+	}
+
+	/// Gets or registers a `Counter` under `name` (qualified by any registry namespace).
+	/// Rejects invalid metric names or conflicting metric types already registered under the same name.
+
+	pub fun Counter(self, name: String, help: String) -> Counter ! String {
+		let resCell = box OptCounterSlot{ val: .None }
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match QualifyMetricName(st.namespace, name) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(fullName) => {
+					var entries = st.entries
+					if let .Some(existing) = entries.Get(fullName) {
+						match existing {
+							.CounterEntry(c) => {
+								resCell.val = .Some(c)
+							}
+							_ => {
+								errCell.val = "prometheus: metric \"" + fullName + "\" already registered as " + KindName(EntryKind(existing)) + " (cannot register as counter)"
+							}
+						}
+					} else {
+						match Counter.NewWithConst(fullName, help, st.constLabels) {
+							.Err(e) => {
+								errCell.val = e
+							}
+							.Ok(c) => {
+								entries.Set(fullName, .CounterEntry(c))
+								var cur = *st
+								cur.entries = entries
+								*st = cur
+								resCell.val = .Some(c)
+							}
+						}
+					}
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		match resCell.val {
+			.Some(c) => .Ok(c)
+			.None => .Err("prometheus: failed to create counter")
+		}
+	}
+
+	/// Gets or registers a `Gauge` under `name` (qualified by any registry namespace).
+	/// Rejects invalid metric names or conflicting metric types already registered under the same name.
+
+	pub fun Gauge(self, name: String, help: String) -> Gauge ! String {
+		let resCell = box OptGaugeSlot{ val: .None }
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match QualifyMetricName(st.namespace, name) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(fullName) => {
+					var entries = st.entries
+					if let .Some(existing) = entries.Get(fullName) {
+						match existing {
+							.GaugeEntry(g) => {
+								resCell.val = .Some(g)
+							}
+							_ => {
+								errCell.val = "prometheus: metric \"" + fullName + "\" already registered as " + KindName(EntryKind(existing)) + " (cannot register as gauge)"
+							}
+						}
+					} else {
+						match Gauge.NewWithConst(fullName, help, st.constLabels) {
+							.Err(e) => {
+								errCell.val = e
+							}
+							.Ok(g) => {
+								entries.Set(fullName, .GaugeEntry(g))
+								var cur = *st
+								cur.entries = entries
+								*st = cur
+								resCell.val = .Some(g)
+							}
+						}
+					}
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		match resCell.val {
+			.Some(g) => .Ok(g)
+			.None => .Err("prometheus: failed to create gauge")
+		}
+	}
+
+	/// Gets or registers a `Histogram` under `name` with `buckets`.
+	/// Rejects invalid metric names, invalid bounds, `"le"` constant-label collision, or conflicting metric types / bucket definitions.
+
+	pub fun Histogram(self, name: String, help: String, buckets: List[F64]) -> Histogram ! String {
+		let normBounds = try NormalizeHistogramBounds(buckets)
+		let resCell = box OptHistSlot{ val: .None }
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match QualifyMetricName(st.namespace, name) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(fullName) => {
+					var entries = st.entries
+					if let .Some(existing) = entries.Get(fullName) {
+						match existing {
+							.HistogramEntry(h) => {
+								if F64ListEquals(h.Buckets(), normBounds) {
+									resCell.val = .Some(h)
+								} else {
+									errCell.val = "prometheus: histogram \"" + fullName + "\" already registered with different buckets"
+								}
+							}
+							_ => {
+								errCell.val = "prometheus: metric \"" + fullName + "\" already registered as " + KindName(EntryKind(existing)) + " (cannot register as histogram)"
+							}
+						}
+					} else {
+						match Histogram.NewWithConst(fullName, help, normBounds, st.constLabels) {
+							.Err(e) => {
+								errCell.val = e
+							}
+							.Ok(h) => {
+								entries.Set(fullName, .HistogramEntry(h))
+								var cur = *st
+								cur.entries = entries
+								*st = cur
+								resCell.val = .Some(h)
+							}
+						}
+					}
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		match resCell.val {
+			.Some(h) => .Ok(h)
+			.None => .Err("prometheus: failed to create histogram")
+		}
+	}
+
+	/// Gets or registers a `Histogram` under `name` using `DefaultBuckets()`.
+
+	pub fun DefaultHistogram(self, name: String, help: String) -> Histogram ! String {
+		self.Histogram(name, help, DefaultBuckets())
+	}
+
+	/// Gets or registers a `Summary` under `name` with `quantiles`.
+	/// Rejects invalid metric names, out-of-range quantiles, `"quantile"` constant-label collision, or conflicting metric types / quantile definitions.
+
+	pub fun Summary(self, name: String, help: String, quantiles: List[F64]) -> Summary ! String {
+		let normQuantiles = try NormalizeSummaryQuantiles(quantiles)
+		let resCell = box OptSummarySlot{ val: .None }
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match QualifyMetricName(st.namespace, name) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(fullName) => {
+					var entries = st.entries
+					if let .Some(existing) = entries.Get(fullName) {
+						match existing {
+							.SummaryEntry(s) => {
+								if F64ListEquals(s.Quantiles(), normQuantiles) {
+									resCell.val = .Some(s)
+								} else {
+									errCell.val = "prometheus: summary \"" + fullName + "\" already registered with different quantiles"
+								}
+							}
+							_ => {
+								errCell.val = "prometheus: metric \"" + fullName + "\" already registered as " + KindName(EntryKind(existing)) + " (cannot register as summary)"
+							}
+						}
+					} else {
+						match Summary.NewWithConst(fullName, help, normQuantiles, st.constLabels) {
+							.Err(e) => {
+								errCell.val = e
+							}
+							.Ok(s) => {
+								entries.Set(fullName, .SummaryEntry(s))
+								var cur = *st
+								cur.entries = entries
+								*st = cur
+								resCell.val = .Some(s)
+							}
+						}
+					}
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		match resCell.val {
+			.Some(s) => .Ok(s)
+			.None => .Err("prometheus: failed to create summary")
+		}
+	}
+
+	/// Gets or registers a `Summary` under `name` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
+
+	pub fun DefaultSummary(self, name: String, help: String) -> Summary ! String {
+		self.Summary(name, help, DefaultQuantiles())
+	}
+
+	/// Shared implementation for `Register*`: checks the registry name/reserved key, attaches
+	/// registry constant labels, and inserts the metric entry.
+	fun RegisterStandalone(self, mName: String, reservedKey: String, reservedErr: String, attach: (Map[String, String]) -> Unit ! String, makeEntry: () -> MetricEntry) -> Unit ! String {
+		let constLabels = try self.PrepareConstLabels(mName, reservedKey, reservedErr)
+		try attach(constLabels)
+		self.InsertEntry(mName, makeEntry())
+	}
+
+	/// Strictly registers a standalone `Counter` under its name, failing if any metric with that name already exists.
+
+	pub fun RegisterCounter(self, counter: Counter) -> Unit ! String {
+		self.RegisterStandalone(counter.Name(), "", "", (lbls: Map[String, String]) => counter.AttachConstLabels(lbls), () => .CounterEntry(counter))
+	}
+
+	/// Strictly registers a standalone `Gauge` under its name, failing if any metric with that name already exists.
+
+	pub fun RegisterGauge(self, gauge: Gauge) -> Unit ! String {
+		self.RegisterStandalone(gauge.Name(), "", "", (lbls: Map[String, String]) => gauge.AttachConstLabels(lbls), () => .GaugeEntry(gauge))
+	}
+
+	/// Strictly registers a standalone `Histogram` under its name, failing if any metric with that name already exists or `constLabels` contains `"le"`.
+
+	pub fun RegisterHistogram(self, histogram: Histogram) -> Unit ! String {
+		self.RegisterStandalone(histogram.Name(), "le", RESERVED_LE_ERR, (lbls: Map[String, String]) => histogram.AttachConstLabels(lbls), () => .HistogramEntry(histogram))
+	}
+
+	/// Strictly registers a standalone `Summary` under its name, failing if any metric with that name already exists or `constLabels` contains `"quantile"`.
+
+	pub fun RegisterSummary(self, summary: Summary) -> Unit ! String {
+		self.RegisterStandalone(summary.Name(), "quantile", RESERVED_QUANTILE_ERR, (lbls: Map[String, String]) => summary.AttachConstLabels(lbls), () => .SummaryEntry(summary))
+	}
+
+	/// Renders all registered metric families in deterministic Prometheus Text Exposition Format `0.0.4`.
+
+	pub fun Render(self) -> String {
+		let orderedCell = box EntryListSlot{ val: [] }
+		self.mu.With((st) => {
+			var names = st.entries.Keys()
+			SortStrings(var names)
+			let ordered = List[MetricEntry].WithCapacity(names.Len())
+			var i = 0
+			for i < names.Len() {
+				if let .Some(entry) = st.entries.Get(names[i]) {
+					ordered.Push(entry)
+				}
+				i += 1
+			}
+			orderedCell.val = ordered
+		})
+		let ordered = orderedCell.val
+		if ordered.Len() == 0 { return "" }
+		let sb = StringBuilder.New()
+		var i = 0
+		for i < ordered.Len() {
+			match ordered[i] {
+				.CounterEntry(c) => {
+					RenderCounterToBuilder(c, sb)
+				}
+				.GaugeEntry(g) => {
+					RenderGaugeToBuilder(g, sb)
+				}
+				.HistogramEntry(h) => {
+					RenderHistogramToBuilder(h, sb)
+				}
+				.SummaryEntry(s) => {
+					RenderSummaryToBuilder(s, sb)
+				}
+			}
+			i += 1
+		}
+		sb.Build()
+	}
+
+	/// Builds a `200 OK` `http.Response` with `Content-Type: text/plain; version=0.0.4; charset=utf-8` and the rendered metrics payload.
+
+	pub fun Response(self) -> http.Response {
+		let body = self.Render()
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", CONTENT_TYPE)
+		hdrs.Set("Content-Length", body.Len().ToString())
+		http.Response{
+			status: 200
+			statusText: "OK"
+			headers: hdrs
+			body: body
+		}
+	}
+
+	/// Handles an incoming `std.http` scrape request (`200 OK` for `GET` and `HEAD`, `405 Method Not Allowed` with `Allow: GET, HEAD` otherwise).
+
+	pub fun HandleMetrics(self, req: http.Request) -> http.Response {
+		let m = NormalizeHttpMethod(req.method)
+		if m == "GET" { return self.Response() }
+		if m == "HEAD" {
+			var resp = self.Response()
+			resp.body = ""
+			return resp
+		}
+		let resp = http.Response.New(405, "Method Not Allowed", "405 Method Not Allowed")
+		resp.headers.Set("Allow", "GET, HEAD")
+		resp
+	}
+
+	/// Returns a closure `(http.Request) -> http.Response` suitable for passing directly to `http.Server.Serve` or `http.Server.ServeOne`.
+
+	pub fun Handler(self) -> (http.Request) -> http.Response {
+		let reg = self
+		(req: http.Request) => reg.HandleMetrics(req)
+	}
+}

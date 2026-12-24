@@ -1,0 +1,280 @@
+import core.math
+
+import std.http
+
+struct SummarySeries {
+	pairs: List[LabelPair]
+	samples: List[F64]
+	sorted: List[F64]
+	sortedValid: Bool
+	sum: F64
+	count: I64
+	sampleSeen: I64
+}
+
+struct SummaryRenderRow {
+	pairs: List[LabelPair]
+	sortedSamples: List[F64]
+	sum: F64
+	count: I64
+}
+
+struct SummaryInner {
+	name: String
+	help: String
+	quantiles: List[F64]
+	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
+	indexByKey: Map[String, I64]
+	series: List[SummarySeries]
+	maxSamples: I64
+	maxSeries: I64
+	rngState: I64
+}
+
+/// Configurable-quantile Prometheus `summary` metric supporting both unlabeled and multi-label series.
+pub struct Summary {
+	mu: Mutex[SummaryInner]
+}
+
+/// Pre-validated labeled handle bound to a specific label set of a `Summary`.
+pub struct LabeledSummary {
+	summary: Summary
+	seriesKey: String
+	pairs: List[LabelPair]
+}
+
+fun NormalizeSummaryQuantiles(rawQuantiles: List[F64]) -> List[F64] ! String {
+	var valid = List[F64].WithCapacity(rawQuantiles.Len())
+	var i = 0
+	for i < rawQuantiles.Len() {
+		let q = rawQuantiles[i]
+		if IsNaN(q) || q < 0.0 || q > 1.0 {
+			return .Err("prometheus: summary quantile objective must be within [0.0, 1.0]")
+		}
+		let norm = if q == 0.0 { 0.0 } else { q }
+		valid.Push(norm)
+		i += 1
+	}
+	SortF64List(var valid)
+	let dedup = List[F64].WithCapacity(valid.Len())
+	var j = 0
+	for j < valid.Len() {
+		if j == 0 || valid[j] != valid[j - 1] {
+			dedup.Push(valid[j])
+		}
+		j += 1
+	}
+	.Ok(dedup)
+}
+
+fun ComputeSortedQuantile(sorted: List[F64], q: F64) -> F64 {
+	let n = sorted.Len()
+	if n == 0 || IsNaN(q) || q < 0.0 || q > 1.0 { return NaN() }
+	if q <= 0.0 { return sorted[0] }
+	if q >= 1.0 { return sorted[n - 1] }
+	let raw = q * n as F64 - 1e-12
+	var rank = math.Ceil(raw) as I64
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > n {
+		rank = n
+	}
+	sorted[rank - 1]
+}
+
+/// Returns the cached sorted view of a summary reservoir, rebuilding it lazily after observations.
+fun EnsureSummarySorted(var series: SummarySeries) -> List[F64] {
+	if series.sortedValid { return series.sorted }
+	var next = CloneF64List(series.samples)
+	SortF64List(var next)
+	series.sorted = next
+	series.sortedValid = true
+	next
+}
+
+/// Advances the Summary reservoir PRNG using SplitMix64 mixing (full 64-bit state).
+fun NextSummaryRng(state: I64) -> I64 {
+	var z = state as U64 + 0x9E3779B97F4A7C15u64
+	z = (z ^ z >> 30u64) * 0xBF58476D1CE4E5B9u64
+	z = (z ^ z >> 27u64) * 0x94D049BB133111EBu64
+	z = z ^ z >> 31u64
+	z as I64
+}
+
+/// Maps PRNG state to an unbiased sample index in `0..bound` (high 63 bits + rejection).
+fun NextSummaryBound(state: I64, bound: I64) -> I64 {
+	if bound <= 1 { return 0 }
+	let n = bound as U64
+	let raw = state as U64 >> 1u64
+	let limit = 0x7FFFFFFFFFFFFFFFu64 / n * n
+	if raw < limit { return (raw % n) as I64 }
+	let remixed = NextSummaryRng(state) as U64 >> 1u64
+	(remixed % n) as I64
+}
+
+fun SummaryEnsureOrObserveLocked(var st: SummaryInner, seriesKey: String, pairs: List[LabelPair], hasObs: Bool, v: F64) -> Bool {
+	var idxMap = st.indexByKey
+	var list = st.series
+	var targetIdx = -1
+	if let .Some(idx) = idxMap.Get(seriesKey) {
+		targetIdx = idx
+	} else {
+		if list.Len() >= st.maxSeries { return false }
+		targetIdx = list.Len()
+		idxMap.Set(seriesKey, targetIdx)
+		let emptySamples: List[F64] = []
+		let emptySorted: List[F64] = []
+		list.Push(SummarySeries{
+			pairs: pairs
+			samples: emptySamples
+			sorted: emptySorted
+			sortedValid: true
+			sum: 0.0
+			count: 0
+			sampleSeen: 0
+		})
+	}
+	if hasObs {
+		let cur = list[targetIdx]
+		var samples = cur.samples
+		var sampleSeen = cur.sampleSeen
+		var rngState = st.rngState
+		if !IsNaN(v) {
+			sampleSeen += 1
+			if samples.Len() < st.maxSamples {
+				samples.Push(v)
+			} else {
+				rngState = NextSummaryRng(rngState)
+				let j = NextSummaryBound(rngState, sampleSeen)
+				if j < st.maxSamples {
+					samples.Set(j, v)
+				}
+			}
+		}
+		list.Set(targetIdx, SummarySeries{
+			pairs: cur.pairs
+			samples: samples
+			sorted: cur.sorted
+			sortedValid: false
+			sum: cur.sum + v
+			count: cur.count + 1
+			sampleSeen: sampleSeen
+		})
+		st.rngState = rngState
+	}
+	st.indexByKey = idxMap
+	st.series = list
+	true
+}
+
+fun SummaryDeleteSeriesLocked(var st: SummaryInner, seriesKey: String) -> Bool {
+	let idx = match st.indexByKey.Get(seriesKey) {
+		.Some(i) => i
+		.None => return false
+	}
+	var idxMap = st.indexByKey
+	var list = st.series
+	let lastIdx = list.Len() - 1
+	if idx != lastIdx {
+		let moved = list[lastIdx]
+		list.Set(idx, moved)
+		idxMap.Set(EncodeSeriesKey(moved.pairs), idx)
+	}
+	_ = list.Pop()
+	_ = idxMap.Delete(seriesKey)
+	st.indexByKey = idxMap
+	st.series = list
+	true
+}
+
+fun SiftDownSummaryRows(var rows: List[SummaryRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
+	var root = rootIn
+	for root * 2 + 1 <= end {
+		let child = root * 2 + 1
+		var swapIdx = root
+		if CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child].pairs) < 0 {
+			swapIdx = child
+		}
+		if child + 1 <= end && CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child + 1].pairs) < 0 {
+			swapIdx = child + 1
+		}
+		if swapIdx == root { break }
+		rows.Swap(root, swapIdx)
+		root = swapIdx
+	}
+}
+
+fun SortSummaryRows(var rows: List[SummaryRenderRow], constPairs: List[LabelPair]) {
+	let n = rows.Len()
+	if n <= 1 { return }
+	var start = (n - 2) / 2
+	for start >= 0 {
+		SiftDownSummaryRows(var rows, start, n - 1, constPairs)
+		start -= 1
+	}
+	var end = n - 1
+	for end > 0 {
+		rows.Swap(end, 0)
+		end -= 1
+		SiftDownSummaryRows(var rows, 0, end, constPairs)
+	}
+}
+
+fun RenderSummaryToBuilder(summary: Summary, sb: StringBuilder) {
+	summary.mu.With((st) => {
+		var cur = *st
+		var out = sb
+		let constPairs = cur.constPairs
+		let qLen = cur.quantiles.Len()
+		let linesPerSeries = qLen + 2
+		let constBytes = EstimateLabelsBytes(constPairs)
+		let headerBytes = cur.name.Len() * 2 + cur.help.Len() * 2 + constBytes * linesPerSeries + 96
+		if cur.series.Len() == 0 {
+			ReserveRenderCapacity(out, headerBytes + (cur.name.Len() + 96) * linesPerSeries)
+			AppendMetricHeader(out, cur.name, cur.help, "summary")
+			let emptyPairs: List[LabelPair] = []
+			var qi = 0
+			for qi < qLen {
+				AppendSampleLineQuantileF64(out, cur.name, constPairs, emptyPairs, cur.quantiles[qi], NaN())
+				qi += 1
+			}
+			AppendSampleLinePlainF64(out, cur.name, "_sum", constPairs, emptyPairs, 0.0)
+			AppendSampleLinePlainI64(out, cur.name, "_count", constPairs, emptyPairs, 0)
+		} else {
+			var rows = List[SummaryRenderRow].WithCapacity(cur.series.Len())
+			var estimate = headerBytes
+			var i = 0
+			for i < cur.series.Len() {
+				var s = cur.series[i]
+				let sorted = EnsureSummarySorted(var s)
+				cur.series.Set(i, s)
+				estimate += (cur.name.Len() + EstimateLabelsBytes(s.pairs) + 96) * linesPerSeries
+				rows.Push(SummaryRenderRow{
+					pairs: s.pairs
+					sortedSamples: sorted
+					sum: s.sum
+					count: s.count
+				})
+				i += 1
+			}
+			ReserveRenderCapacity(out, estimate)
+			AppendMetricHeader(out, cur.name, cur.help, "summary")
+			SortSummaryRows(var rows, constPairs)
+			var r = 0
+			for r < rows.Len() {
+				let row = rows[r]
+				var qi = 0
+				for qi < qLen {
+					AppendSampleLineQuantileF64(out, cur.name, constPairs, row.pairs, cur.quantiles[qi], ComputeSortedQuantile(row.sortedSamples, cur.quantiles[qi]))
+					qi += 1
+				}
+				AppendSampleLinePlainF64(out, cur.name, "_sum", constPairs, row.pairs, row.sum)
+				AppendSampleLinePlainI64(out, cur.name, "_count", constPairs, row.pairs, row.count)
+				r += 1
+			}
+		}
+		*st = cur
+	})
+}

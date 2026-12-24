@@ -1,0 +1,468 @@
+import core.math
+
+import std.http
+
+fun NextMergedLabelPair(constPairs: List[LabelPair], varPairs: List[LabelPair], var cur: MergeCursor) -> LabelPair {
+	let cl = constPairs.Len()
+	let vl = varPairs.Len()
+	if cur.ci >= cl {
+		let p = varPairs[cur.vi]
+		cur.vi += 1
+		return p
+	}
+	if cur.vi >= vl {
+		let p = constPairs[cur.ci]
+		cur.ci += 1
+		return p
+	}
+	let cp = constPairs[cur.ci]
+	let vp = varPairs[cur.vi]
+	let cmp = CompareStrings(cp.key, vp.key)
+	if cmp < 0 {
+		cur.ci += 1
+		return cp
+	}
+	if cmp > 0 {
+		cur.vi += 1
+		return vp
+	}
+	// Variable label wins if ever equal (disjointness is enforced on insertion).
+	cur.ci += 1
+	cur.vi += 1
+	vp
+}
+
+fun AppendEscapedLabelValue(sb: StringBuilder, v: String) {
+	let n = v.Len()
+	var runStart = 0
+	var i = 0
+	for i < n {
+		let b = v.ByteAt(i)
+		if b == b'\\' || b == b'"' || b == b'\n' {
+			if i > runStart {
+				sb.Append(v[runStart..i])
+			}
+			if b == b'\\' {
+				sb.Append("\\\\")
+			} else if b == b'"' {
+				sb.Append("\\\"")
+			} else {
+				sb.Append("\\n")
+			}
+			runStart = i + 1
+		}
+		i += 1
+	}
+	if runStart < n {
+		sb.Append(v[runStart..n])
+	}
+}
+
+fun AppendEscapedHelp(sb: StringBuilder, v: String) {
+	let n = v.Len()
+	var runStart = 0
+	var i = 0
+	for i < n {
+		let b = v.ByteAt(i)
+		if b == b'\\' || b == b'\n' {
+			if i > runStart {
+				sb.Append(v[runStart..i])
+			}
+			if b == b'\\' {
+				sb.Append("\\\\")
+			} else {
+				sb.Append("\\n")
+			}
+			runStart = i + 1
+		}
+		i += 1
+	}
+	if runStart < n {
+		sb.Append(v[runStart..n])
+	}
+}
+
+fun CompareLabelPairs(a: List[LabelPair], b: List[LabelPair]) -> I64 {
+	let minLen = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var i = 0
+	for i < minLen {
+		let kc = CompareStrings(a[i].key, b[i].key)
+		if kc != 0 { return kc }
+		let vc = CompareStrings(a[i].value, b[i].value)
+		if vc != 0 { return vc }
+		i += 1
+	}
+	if a.Len() < b.Len() { return -1 }
+	if a.Len() > b.Len() { return 1 }
+	0
+}
+
+fun CompareMergedLabelPairs(constPairs: List[LabelPair], a: List[LabelPair], b: List[LabelPair]) -> I64 {
+	if constPairs.Len() == 0 { return CompareLabelPairs(a, b) }
+	let cl = constPairs.Len()
+	let al = a.Len()
+	let bl = b.Len()
+	var ca = MergeCursor{ ci: 0; vi: 0 }
+	var cb = MergeCursor{ ci: 0; vi: 0 }
+	for true {
+		let aHas = ca.ci < cl || ca.vi < al
+		let bHas = cb.ci < cl || cb.vi < bl
+		if !aHas && !bHas { return 0 }
+		if !aHas { return -1 }
+		if !bHas { return 1 }
+		let pa = NextMergedLabelPair(constPairs, a, var ca)
+		let pb = NextMergedLabelPair(constPairs, b, var cb)
+		let kc = CompareStrings(pa.key, pb.key)
+		if kc != 0 { return kc }
+		let vc = CompareStrings(pa.value, pb.value)
+		if vc != 0 { return vc }
+	}
+	0
+}
+
+fun AppendLabelPairBody(sb: StringBuilder, p: LabelPair) {
+	sb.Append(p.key)
+	sb.Append("=\"")
+	AppendEscapedLabelValue(sb, p.value)
+	sb.AppendByte(b'"')
+}
+
+fun AppendMergedLabelPairsBody(sb: StringBuilder, constPairs: List[LabelPair], varPairs: List[LabelPair]) {
+	if constPairs.Len() == 0 {
+		var i = 0
+		for i < varPairs.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendLabelPairBody(sb, varPairs[i])
+			i += 1
+		}
+		return
+	}
+	let cl = constPairs.Len()
+	let vl = varPairs.Len()
+	var cur = MergeCursor{ ci: 0; vi: 0 }
+	var first = true
+	for true {
+		if cur.ci >= cl && cur.vi >= vl { break }
+		let p = NextMergedLabelPair(constPairs, varPairs, var cur)
+		if !first {
+			sb.AppendByte(b',')
+		}
+		first = false
+		AppendLabelPairBody(sb, p)
+	}
+}
+
+fun AppendMetricHeader(sb: StringBuilder, name: String, help: String, typeName: String) {
+	if help.Len() > 0 {
+		sb.Append("# HELP ")
+		sb.Append(name)
+		sb.AppendByte(b' ')
+		AppendEscapedHelp(sb, help)
+		sb.AppendByte(b'\n')
+	}
+	sb.Append("# TYPE ")
+	sb.Append(name)
+	sb.AppendByte(b' ')
+	sb.Append(typeName)
+	sb.AppendByte(b'\n')
+}
+
+fun AppendSampleNamePlain(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair]) {
+	sb.Append(metricName)
+	if suffix.Len() > 0 {
+		sb.Append(suffix)
+	}
+	if constPairs.Len() > 0 || varPairs.Len() > 0 {
+		sb.AppendByte(b'{')
+		AppendMergedLabelPairsBody(sb, constPairs, varPairs)
+		sb.AppendByte(b'}')
+	}
+	sb.AppendByte(b' ')
+}
+
+fun AppendSampleNameExtraF64(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair], extraKey: String, extraVal: F64) {
+	sb.Append(metricName)
+	if suffix.Len() > 0 {
+		sb.Append(suffix)
+	}
+	sb.AppendByte(b'{')
+	if constPairs.Len() > 0 || varPairs.Len() > 0 {
+		AppendMergedLabelPairsBody(sb, constPairs, varPairs)
+		sb.AppendByte(b',')
+	}
+	sb.Append(extraKey)
+	sb.Append("=\"")
+	AppendFormatFloat(sb, extraVal)
+	sb.AppendByte(b'"')
+	sb.AppendByte(b'}')
+	sb.AppendByte(b' ')
+}
+
+fun AppendSampleLineF64(sb: StringBuilder, metricName: String, constPairs: List[LabelPair], varPairs: List[LabelPair], sampleVal: F64) {
+	AppendSampleNamePlain(sb, metricName, "", constPairs, varPairs)
+	AppendFormatFloat(sb, sampleVal)
+	sb.AppendByte(b'\n')
+}
+
+fun AppendSampleLinePlainF64(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair], sampleVal: F64) {
+	AppendSampleNamePlain(sb, metricName, suffix, constPairs, varPairs)
+	AppendFormatFloat(sb, sampleVal)
+	sb.AppendByte(b'\n')
+}
+
+fun AppendSampleLinePlainI64(sb: StringBuilder, metricName: String, suffix: String, constPairs: List[LabelPair], varPairs: List[LabelPair], sampleVal: I64) {
+	AppendSampleNamePlain(sb, metricName, suffix, constPairs, varPairs)
+	sb.AppendI64(sampleVal)
+	sb.AppendByte(b'\n')
+}
+
+fun AppendSampleLineLeI64(sb: StringBuilder, metricName: String, constPairs: List[LabelPair], varPairs: List[LabelPair], boundVal: F64, sampleVal: I64) {
+	AppendSampleNameExtraF64(sb, metricName, "_bucket", constPairs, varPairs, "le", boundVal)
+	sb.AppendI64(sampleVal)
+	sb.AppendByte(b'\n')
+}
+
+fun AppendSampleLineQuantileF64(sb: StringBuilder, metricName: String, constPairs: List[LabelPair], varPairs: List[LabelPair], quantile: F64, sampleVal: F64) {
+	AppendSampleNameExtraF64(sb, metricName, "", constPairs, varPairs, "quantile", quantile)
+	AppendFormatFloat(sb, sampleVal)
+	sb.AppendByte(b'\n')
+}
+
+fun KindName(kind: I64) -> String {
+	if kind == KIND_COUNTER { return "counter" }
+	if kind == KIND_GAUGE { return "gauge" }
+	if kind == KIND_HISTOGRAM { return "histogram" }
+	"summary"
+}
+
+fun MergeConstLabels(existing: Map[String, String], extraConst: Map[String, String]) -> Map[String, String] {
+	let merged = CloneMap(existing)
+	for k, v in extraConst {
+		merged.Set(k, v)
+	}
+	merged
+}
+
+fun FindConstLabelConflict(extraConst: Map[String, String], seriesPairs: List[List[LabelPair]]) -> ?String {
+	var si = 0
+	for si < seriesPairs.Len() {
+		let pairs = seriesPairs[si]
+		var pi = 0
+		for pi < pairs.Len() {
+			let k = pairs[pi].key
+			if extraConst.Has(k) {
+				return .Some("prometheus: label \"" + k + "\" conflicts with registry constant label")
+			}
+			pi += 1
+		}
+		si += 1
+	}
+	.None
+}
+
+/// Collects `pairs` from every series in `series` using `getPairs`.
+fun CollectSeriesLabelPairs[T](series: List[T], getPairs: (T) -> List[LabelPair]) -> List[List[LabelPair]] {
+	let out = List[List[LabelPair]].WithCapacity(series.Len())
+	var i = 0
+	for i < series.Len() {
+		out.Push(getPairs(series[i]))
+		i += 1
+	}
+	out
+}
+
+/// Shared implementation for `AttachConstLabels`: validates reserved keys and series conflicts,
+/// then merges `extraConst` into `constLabels` (returns the merged map).
+fun ResolveAttachedConstLabels(constLabels: Map[String, String], seriesPairs: List[List[LabelPair]], extraConst: Map[String, String], reservedKey: String, reservedErr: String) -> Map[String, String] ! String {
+	if extraConst.Len() == 0 { return .Ok(constLabels) }
+	if reservedKey.Len() > 0 && extraConst.Has(reservedKey) {
+		return .Err(reservedErr)
+	}
+	match FindConstLabelConflict(extraConst, seriesPairs) {
+		.Some(conflict) => .Err(conflict)
+		.None => .Ok(MergeConstLabels(constLabels, extraConst))
+	}
+}
+
+/// Shared `AttachConstLabels` driver for every metric family: under `mu`, reads the existing
+/// constant labels and series label pairs, validates `extraConst` via `ResolveAttachedConstLabels`,
+/// and writes the merged constant labels back on success.
+fun AttachConstLabelsShared[T](mu: Mutex[T], extraConst: Map[String, String], readConst: (^T) -> Map[String, String], readSeriesPairs: (^T) -> List[List[LabelPair]], writeConst: (^T, Map[String, String]) -> Unit, reservedKey: String, reservedErr: String) -> Unit ! String {
+	if extraConst.Len() == 0 { return .Ok(.()) }
+	let errCell = box OptStrSlot{ val: .None }
+	mu.With((st) => {
+		let seriesPairs = readSeriesPairs(st)
+		match ResolveAttachedConstLabels(readConst(st), seriesPairs, extraConst, reservedKey, reservedErr) {
+			.Ok(merged) => {
+				writeConst(st, merged)
+			}
+			.Err(e) => {
+				errCell.val = .Some(e)
+			}
+		}
+	})
+	match errCell.val {
+		.Some(e) => .Err(e)
+		.None => .Ok(.())
+	}
+}
+
+// ============================================================================
+// Counter
+// ============================================================================
+
+struct CounterSeries {
+	pairs: List[LabelPair]
+	val: F64
+}
+
+struct CounterRenderRow {
+	pairs: List[LabelPair]
+	val: F64
+}
+
+struct CounterInner {
+	name: String
+	help: String
+	constLabels: Map[String, String]
+	constPairs: List[LabelPair]
+	indexByKey: Map[String, I64]
+	series: List[CounterSeries]
+	maxSeries: I64
+}
+
+/// Monotonically increasing Prometheus `counter` metric supporting both unlabeled and multi-label series.
+pub struct Counter {
+	mu: Mutex[CounterInner]
+}
+
+/// Pre-validated labeled handle bound to a specific label set of a `Counter`.
+pub struct LabeledCounter {
+	counter: Counter
+	seriesKey: String
+	pairs: List[LabelPair]
+}
+
+fun CounterAddSeriesLocked(var st: CounterInner, seriesKey: String, pairs: List[LabelPair], delta: F64) -> Bool {
+	var idxMap = st.indexByKey
+	var list = st.series
+	if let .Some(idx) = idxMap.Get(seriesKey) {
+		let cur = list[idx]
+		list.Set(idx, CounterSeries{ pairs: cur.pairs; val: cur.val + delta })
+		st.indexByKey = idxMap
+		st.series = list
+		return true
+	}
+	if list.Len() >= st.maxSeries { return false }
+	let idx = list.Len()
+	idxMap.Set(seriesKey, idx)
+	list.Push(CounterSeries{ pairs: pairs; val: delta })
+	st.indexByKey = idxMap
+	st.series = list
+	true
+}
+
+fun CounterDeleteSeriesLocked(var st: CounterInner, seriesKey: String) -> Bool {
+	let idx = match st.indexByKey.Get(seriesKey) {
+		.Some(i) => i
+		.None => return false
+	}
+	var idxMap = st.indexByKey
+	var list = st.series
+	let lastIdx = list.Len() - 1
+	if idx != lastIdx {
+		let moved = list[lastIdx]
+		list.Set(idx, moved)
+		idxMap.Set(EncodeSeriesKey(moved.pairs), idx)
+	}
+	_ = list.Pop()
+	_ = idxMap.Delete(seriesKey)
+	st.indexByKey = idxMap
+	st.series = list
+	true
+}
+
+fun SiftDownCounterRows(var rows: List[CounterRenderRow], rootIn: I64, end: I64, constPairs: List[LabelPair]) {
+	var root = rootIn
+	for root * 2 + 1 <= end {
+		let child = root * 2 + 1
+		var swapIdx = root
+		if CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child].pairs) < 0 {
+			swapIdx = child
+		}
+		if child + 1 <= end && CompareMergedLabelPairs(constPairs, rows[swapIdx].pairs, rows[child + 1].pairs) < 0 {
+			swapIdx = child + 1
+		}
+		if swapIdx == root { break }
+		rows.Swap(root, swapIdx)
+		root = swapIdx
+	}
+}
+
+fun SortCounterRows(var rows: List[CounterRenderRow], constPairs: List[LabelPair]) {
+	let n = rows.Len()
+	if n <= 1 { return }
+	var start = (n - 2) / 2
+	for start >= 0 {
+		SiftDownCounterRows(var rows, start, n - 1, constPairs)
+		start -= 1
+	}
+	var end = n - 1
+	for end > 0 {
+		rows.Swap(end, 0)
+		end -= 1
+		SiftDownCounterRows(var rows, 0, end, constPairs)
+	}
+}
+
+fun EstimateLabelsBytes(pairs: List[LabelPair]) -> I64 {
+	var total = 0
+	var i = 0
+	for i < pairs.Len() {
+		let p = pairs[i]
+		total += p.key.Len() + p.value.Len() * 2 + 8
+		i += 1
+	}
+	total
+}
+
+fun ReserveRenderCapacity(out: StringBuilder, estimated: I64) {
+	if estimated > 0 {
+		out.Reserve(estimated)
+	}
+}
+
+fun RenderCounterToBuilder(counter: Counter, sb: StringBuilder) {
+	counter.mu.With((st) => {
+		var out = sb
+		let constPairs = st.constPairs
+		let headerBytes = st.name.Len() * 2 + st.help.Len() * 2 + EstimateLabelsBytes(constPairs) + 64
+		if st.series.Len() == 0 {
+			ReserveRenderCapacity(out, headerBytes + st.name.Len() + 64)
+			AppendMetricHeader(out, st.name, st.help, "counter")
+			let emptyPairs: List[LabelPair] = []
+			AppendSampleLineF64(out, st.name, constPairs, emptyPairs, 0.0)
+		} else {
+			var rows = List[CounterRenderRow].WithCapacity(st.series.Len())
+			var estimate = headerBytes
+			var i = 0
+			for i < st.series.Len() {
+				let s = st.series[i]
+				estimate += st.name.Len() + EstimateLabelsBytes(s.pairs) + 64
+				rows.Push(CounterRenderRow{ pairs: s.pairs; val: s.val })
+				i += 1
+			}
+			ReserveRenderCapacity(out, estimate)
+			AppendMetricHeader(out, st.name, st.help, "counter")
+			SortCounterRows(var rows, constPairs)
+			var r = 0
+			for r < rows.Len() {
+				let row = rows[r]
+				AppendSampleLineF64(out, st.name, constPairs, row.pairs, row.val)
+				r += 1
+			}
+		}
+	})
+}

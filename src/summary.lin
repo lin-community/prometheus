@@ -1,0 +1,541 @@
+import core.math
+
+import std.http
+
+def Summary {
+	/// Creates a standalone `Summary` with sorted, deduplicated quantile objectives in `[0.0, 1.0]`.
+	pub fun New(name: String, help: String, quantiles: List[F64]) -> Summary ! String {
+		let emptyConst: Map[String, String] = [:]
+		Summary.NewWithConst(name, help, quantiles, emptyConst)
+	}
+
+	/// Creates a standalone `Summary` capturing at most `maxSamples` retained samples per series via reservoir sampling.
+	pub fun NewWithMaxSamples(name: String, help: String, quantiles: List[F64], maxSamples: I64) -> Summary ! String {
+		let emptyConst: Map[String, String] = [:]
+		Summary.NewWithConstAndLimits(name, help, quantiles, emptyConst, maxSamples, DEFAULT_MAX_SERIES)
+	}
+
+	/// Creates a standalone `Summary` with an explicit maximum series cardinality.
+	pub fun NewWithMaxSeries(name: String, help: String, quantiles: List[F64], maxSeries: I64) -> Summary ! String {
+		let emptyConst: Map[String, String] = [:]
+		Summary.NewWithConstAndLimits(name, help, quantiles, emptyConst, DEFAULT_SUMMARY_MAX_SAMPLES, maxSeries)
+	}
+
+	/// Creates a standalone `Summary` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
+
+	pub fun WithDefaultQuantiles(name: String, help: String) -> Summary ! String {
+		Summary.New(name, help, DefaultQuantiles())
+	}
+
+	fun NewWithConst(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String]) -> Summary ! String {
+		Summary.NewWithConstAndLimits(name, help, quantiles, constLabels, DEFAULT_SUMMARY_MAX_SAMPLES, DEFAULT_MAX_SERIES)
+	}
+
+	fun NewWithConstAndLimits(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String], maxSamples: I64, maxSeries: I64) -> Summary ! String {
+		_ = try ValidateMetricName(name)
+		_ = try ValidateMaxSeries(maxSeries)
+		if constLabels.Has("quantile") {
+			return .Err("prometheus: constant label \"quantile\" is reserved for summary quantiles")
+		}
+		if maxSamples <= 0 {
+			return .Err("prometheus: summary maxSamples must be positive")
+		}
+		let normQuantiles = try NormalizeSummaryQuantiles(quantiles)
+		let cloned = CloneMap(constLabels)
+		.Ok(Summary{
+			mu: Mutex[SummaryInner].New(SummaryInner{
+				name: name
+				help: help
+				quantiles: normQuantiles
+				constLabels: cloned
+				constPairs: CanonicalLabelPairs(cloned)
+				indexByKey: [:]
+				series: []
+				maxSamples: maxSamples
+				maxSeries: maxSeries
+				rngState: 1
+			})
+		})
+	}
+
+	/// Returns the metric name.
+
+	pub fun Name(self) -> String {
+		let out = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			out.val = st.name
+		})
+		out.val
+	}
+
+	/// Returns the `# HELP` description text.
+
+	pub fun Help(self) -> String {
+		let out = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			out.val = st.help
+		})
+		out.val
+	}
+
+	/// Returns a copy of the sorted, deduplicated quantile objectives.
+
+	pub fun Quantiles(self) -> List[F64] {
+		let out = box F64ListSlot{ val: [] }
+		self.mu.With((st) => {
+			out.val = CloneF64List(st.quantiles)
+		})
+		out.val
+	}
+
+	/// Returns the maximum number of retained raw samples per series used for quantile estimation.
+
+	pub fun MaxSamples(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSamples
+		})
+		out.val
+	}
+
+	/// Returns the number of raw samples currently retained for the unlabeled series.
+
+	pub fun SampleCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get("") {
+				out.val = st.series[idx].samples.Len()
+			}
+		})
+		out.val
+	}
+
+	/// Returns the number of raw samples currently retained for the series identified by `labels`.
+
+	pub fun SampleCountWith(self, labels: Map[String, String]) -> I64 {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(key) {
+				out.val = st.series[idx].samples.Len()
+			}
+		})
+		out.val
+	}
+
+	/// Configures the maximum number of distinct series retained by this summary and returns it.
+	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Summary ! String {
+		_ = try ValidateMaxSeries(maxSeries)
+		self.mu.With((st) => {
+			var cur = *st
+			cur.maxSeries = maxSeries
+			*st = cur
+		})
+		.Ok(self)
+	}
+
+	/// Returns the configured maximum number of series for this summary.
+	pub fun MaxSeries(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.maxSeries
+		})
+		out.val
+	}
+
+	/// Returns the current number of series stored in this summary.
+	pub fun SeriesCount(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			out.val = st.series.Len()
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by `labels`, freeing its cardinality slot.
+	/// Returns `true` if a matching series existed and was removed.
+	pub fun DeleteLabelValues(self, labels: Map[String, String]) -> Bool {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if SummaryDeleteSeriesLocked(var cur, key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
+	pub fun DeleteLabelValuesSet(self, labels: LabelSet) -> Bool {
+		let out = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			var cur = *st
+			if SummaryDeleteSeriesLocked(var cur, labels.key) {
+				*st = cur
+				out.val = true
+			}
+		})
+		out.val
+	}
+
+	/// Records observation `v` in the unlabeled summary series.
+
+	pub fun Observe(self, v: F64) {
+		self.mu.With((st) => {
+			var cur = *st
+			let emptyPairs: List[LabelPair] = []
+			_ = SummaryEnsureOrObserveLocked(var cur, "", emptyPairs, true, v)
+			*st = cur
+		})
+	}
+
+	/// Returns the total observation count of the unlabeled summary series.
+
+	pub fun Count(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get("") {
+				out.val = st.series[idx].count
+			}
+		})
+		out.val
+	}
+
+	/// Returns the sum of observations of the unlabeled summary series.
+
+	pub fun Sum(self) -> F64 {
+		let out = box F64Slot{ val: 0.0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get("") {
+				out.val = st.series[idx].sum
+			}
+		})
+		out.val
+	}
+
+	/// Estimates quantile `q` (`0.0..=1.0`) for the unlabeled summary series (`NaN` if no finite observations).
+
+	pub fun Quantile(self, q: F64) -> F64 {
+		let emptyLabels: Map[String, String] = [:]
+		self.QuantileWith(emptyLabels, q)
+	}
+
+	/// Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"quantile"` collision).
+
+	pub fun ObserveWith(self, labels: Map[String, String], v: F64) -> Unit ! String {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelsForKind(labels, KIND_SUMMARY, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !SummaryEnsureOrObserveLocked(var cur, key, pairs, true, v) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(.())
+	}
+
+	/// Returns the total observation count of the series identified by `labels`.
+
+	pub fun CountWith(self, labels: Map[String, String]) -> I64 {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(key) {
+				out.val = st.series[idx].count
+			}
+		})
+		out.val
+	}
+
+	/// Returns the sum of observations of the series identified by `labels`.
+
+	pub fun SumWith(self, labels: Map[String, String]) -> F64 {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box F64Slot{ val: 0.0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(key) {
+				out.val = st.series[idx].sum
+			}
+		})
+		out.val
+	}
+
+	/// Records observation `v` in the series identified by a pre-validated `LabelSet`.
+
+	pub fun ObserveWithSet(self, labels: LabelSet, v: F64) -> Unit ! String {
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelSetForKind(labels.labels, KIND_SUMMARY, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(.())
+	}
+
+	/// Returns the total observation count of the series identified by a pre-validated `LabelSet`.
+
+	pub fun CountWithSet(self, labels: LabelSet) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(labels.key) {
+				out.val = st.series[idx].count
+			}
+		})
+		out.val
+	}
+
+	/// Returns the sum of observations of the series identified by a pre-validated `LabelSet`.
+
+	pub fun SumWithSet(self, labels: LabelSet) -> F64 {
+		let out = box F64Slot{ val: 0.0 }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(labels.key) {
+				out.val = st.series[idx].sum
+			}
+		})
+		out.val
+	}
+
+	/// Estimates quantile `q` (`0.0..=1.0`) for the series identified by a pre-validated `LabelSet`.
+
+	pub fun QuantileWithSet(self, labels: LabelSet, q: F64) -> F64 {
+		if IsNaN(q) || q < 0.0 || q > 1.0 { return NaN() }
+		let out = box F64Slot{ val: NaN() }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(labels.key) {
+				var s = st.series[idx]
+				if s.samples.Len() > 0 {
+					let sorted = EnsureSummarySorted(var s)
+					out.val = ComputeSortedQuantile(sorted, q)
+					var cur = *st
+					cur.series.Set(idx, s)
+					*st = cur
+				}
+			}
+		})
+		out.val
+	}
+
+	/// Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledSummary`.
+
+	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledSummary ! String {
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelSetForKind(labels.labels, KIND_SUMMARY, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(LabeledSummary{ summary: self; seriesKey: labels.key; pairs: labels.pairs })
+	}
+
+	/// Estimates quantile `q` (`0.0..=1.0`) for the series identified by `labels` (`NaN` if no finite observations).
+
+	pub fun QuantileWith(self, labels: Map[String, String], q: F64) -> F64 {
+		if IsNaN(q) || q < 0.0 || q > 1.0 { return NaN() }
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let out = box F64Slot{ val: NaN() }
+		self.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(key) {
+				var s = st.series[idx]
+				if s.samples.Len() > 0 {
+					let sorted = EnsureSummarySorted(var s)
+					out.val = ComputeSortedQuantile(sorted, q)
+					var cur = *st
+					cur.series.Set(idx, s)
+					*st = cur
+				}
+			}
+		})
+		out.val
+	}
+
+	/// Validates `labels` (rejecting `"quantile"` collision), initializes the series if absent, and returns a `LabeledSummary`.
+
+	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledSummary ! String {
+		let pairs = CanonicalLabelPairs(labels)
+		let key = EncodeSeriesKey(pairs)
+		let errCell = box StrSlot{ val: "" }
+		self.mu.With((st) => {
+			match ValidateLabelsForKind(labels, KIND_SUMMARY, st.constLabels) {
+				.Err(e) => {
+					errCell.val = e
+				}
+				.Ok(_) => {
+					var cur = *st
+					if !SummaryEnsureOrObserveLocked(var cur, key, pairs, false, 0.0) {
+						errCell.val = SeriesLimitError(st.maxSeries)
+						return
+					}
+					*st = cur
+				}
+			}
+		})
+		if errCell.val != "" { return .Err(errCell.val) }
+		.Ok(LabeledSummary{ summary: self; seriesKey: key; pairs: pairs })
+	}
+
+	/// Clears all recorded series in this summary.
+
+	pub fun Reset(self) {
+		self.mu.With((st) => {
+			var cur = *st
+			cur.indexByKey = [:]
+			cur.series = []
+			*st = cur
+		})
+	}
+
+	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
+		AttachConstLabelsShared[SummaryInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
+			st.constLabels = merged
+			st.constPairs = CanonicalLabelPairs(merged)
+		}, "quantile", RESERVED_QUANTILE_ERR)
+	}
+
+	/// Renders this summary family in Prometheus `0.0.4` text exposition format.
+
+	pub fun Render(self) -> String {
+		let sb = StringBuilder.New()
+		RenderSummaryToBuilder(self, sb)
+		sb.Build()
+	}
+}
+
+def LabeledSummary {
+	/// Records observation `v` in this bound summary series.
+	pub fun Observe(self, v: F64) {
+		self.summary.mu.With((st) => {
+			var cur = *st
+			_ = SummaryEnsureOrObserveLocked(var cur, self.seriesKey, self.pairs, true, v)
+			*st = cur
+		})
+	}
+
+	/// Returns the total observation count of this bound summary series.
+
+	pub fun Count(self) -> I64 {
+		let out = box I64Slot{ val: 0 }
+		self.summary.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(self.seriesKey) {
+				out.val = st.series[idx].count
+			}
+		})
+		out.val
+	}
+
+	/// Returns the sum of observations of this bound summary series.
+
+	pub fun Sum(self) -> F64 {
+		let out = box F64Slot{ val: 0.0 }
+		self.summary.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(self.seriesKey) {
+				out.val = st.series[idx].sum
+			}
+		})
+		out.val
+	}
+
+	/// Estimates quantile `q` (`0.0..=1.0`) for this bound summary series.
+
+	pub fun Quantile(self, q: F64) -> F64 {
+		if IsNaN(q) || q < 0.0 || q > 1.0 { return NaN() }
+		let out = box F64Slot{ val: NaN() }
+		self.summary.mu.With((st) => {
+			if let .Some(idx) = st.indexByKey.Get(self.seriesKey) {
+				var s = st.series[idx]
+				if s.samples.Len() > 0 {
+					let sorted = EnsureSummarySorted(var s)
+					out.val = ComputeSortedQuantile(sorted, q)
+					var cur = *st
+					cur.series.Set(idx, s)
+					*st = cur
+				}
+			}
+		})
+		out.val
+	}
+}
+
+// ============================================================================
+// Registry & std.http Exporter
+// ============================================================================
+
+enum MetricEntry {
+	CounterEntry(Counter)
+	GaugeEntry(Gauge)
+	HistogramEntry(Histogram)
+	SummaryEntry(Summary)
+}
+
+fun EntryKind(entry: MetricEntry) -> I64 {
+	match entry {
+		.CounterEntry(_) => KIND_COUNTER
+		.GaugeEntry(_) => KIND_GAUGE
+		.HistogramEntry(_) => KIND_HISTOGRAM
+		.SummaryEntry(_) => KIND_SUMMARY
+	}
+}
+
+struct RegistryInner {
+	namespace: String
+	constLabels: Map[String, String]
+	entries: Map[String, MetricEntry]
+}
+
+/// Concurrency-safe Prometheus metric registry and `std.http` text `0.0.4` exporter.
+///
+/// Backed by `Mutex`, so `Registry` and all registered metric handles (`Counter`, `Gauge`,
+/// `Histogram`, `Summary`) can be safely shared by value across concurrent `http.Server.Serve` tasks.
+pub struct Registry {
+	mu: Mutex[RegistryInner]
+}
+
+fun QualifyMetricName(namespace: String, name: String) -> String ! String {
+	_ = try ValidateMetricName(name)
+	if namespace.Len() == 0 { return .Ok(name) }
+	let last = namespace.ByteAt(namespace.Len() - 1)
+	let full = if last == b'_' || last == b':' { namespace + name } else { namespace + "_" + name }
+	_ = try ValidateMetricName(full)
+	.Ok(full)
+}

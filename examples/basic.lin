@@ -1,0 +1,14 @@
+import prometheus
+
+pub fun Main() -> I64 {
+	let c = match prometheus.Counter.New("demo_requests_total", "Total demo requests.") {
+		.Ok(v) => v
+		.Err(e) => {
+			Println("error: " + e)
+			return 1
+		}
+	}
+	c.Inc()
+	Println(c.Render())
+	0
+}
