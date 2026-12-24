@@ -15,21 +15,21 @@ fun MakeReq(method: String, path: String) -> http.Request {
 	}
 }
 
-fun IsErrUnit(res: Unit ! String) -> Bool {
+fun IsErrUnit(res: Unit ! PromError) -> Bool {
 	match res {
 		.Ok(_) => false
 		.Err(_) => true
 	}
 }
 
-fun IsErrLabelSet(res: LabelSet ! String) -> Bool {
+fun IsErrLabelSet(res: LabelSet ! PromError) -> Bool {
 	match res {
 		.Ok(_) => false
 		.Err(_) => true
 	}
 }
 
-fun IsErr[T](res: T ! String) -> Bool {
+fun IsErr[T](res: T ! PromError) -> Bool {
 	match res {
 		.Ok(_) => false
 		.Err(_) => true
@@ -101,7 +101,7 @@ fun TestCounterUnlabeledLabeledAndValidation(t: ^testing.Test) {
 	let c = match Counter.New("http_requests_total", "Total HTTP requests.\nEscaped \\ line.") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -127,7 +127,7 @@ fun TestCounterUnlabeledLabeledAndValidation(t: ^testing.Test) {
 	let vec = match Counter.New("api_calls_total", "API calls by method and route") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -136,7 +136,7 @@ fun TestCounterUnlabeledLabeledAndValidation(t: ^testing.Test) {
 	let bound = match vec.WithLabels(["status": "200", "method": "GET", "route": "/Quotes\"Here\"\n"]) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -159,7 +159,7 @@ fun TestGaugeOperationsAndSpecialFloats(t: ^testing.Test) {
 	let g = match Gauge.New("queue_depth", "Current queue depth") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -175,7 +175,7 @@ fun TestGaugeOperationsAndSpecialFloats(t: ^testing.Test) {
 	let special = match Gauge.New("edge_values", "") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -185,7 +185,7 @@ fun TestGaugeOperationsAndSpecialFloats(t: ^testing.Test) {
 	let lg = match special.WithLabels(["kind": "finite"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -215,7 +215,7 @@ fun TestHistogramCumulativeBucketsSortingAndLeCollision(t: ^testing.Test) {
 			t.Equal(FormatFloat(lb[2]), "0.5")
 		}
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 		}
 	}
 	match ExponentialBuckets(0.1, 2.0, 4) {
@@ -227,7 +227,7 @@ fun TestHistogramCumulativeBucketsSortingAndLeCollision(t: ^testing.Test) {
 			t.Equal(eb[3], 0.8)
 		}
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 		}
 	}
 
@@ -247,7 +247,7 @@ fun TestHistogramCumulativeBucketsSortingAndLeCollision(t: ^testing.Test) {
 	let h = match Histogram.New("request_duration_seconds", "Request latency.", [1.0, 0.1, 0.5, 0.1, PosInf()]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -271,7 +271,7 @@ fun TestHistogramCumulativeBucketsSortingAndLeCollision(t: ^testing.Test) {
 	let lh = match Histogram.New("db_query_seconds", "DB query duration", [0.01, 0.1]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -310,7 +310,7 @@ fun TestSummaryQuantilesAndQuantileCollision(t: ^testing.Test) {
 	let s = match Summary.New("rpc_duration_ms", "RPC latency in ms", [0.99, 0.5, 0.9, 0.5]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -336,7 +336,7 @@ fun TestSummaryQuantilesAndQuantileCollision(t: ^testing.Test) {
 	let ls = match Summary.WithDefaultQuantiles("payload_bytes", "Payload size") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -357,7 +357,7 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	let reg = match Registry.WithOptions("lin_app", ["service": "gateway", "env": "prod"]) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -367,7 +367,7 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	let reqs = match reg.Counter("requests_total", "Total requests") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -376,7 +376,7 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	let reqsAgain = match reg.Counter("requests_total", "Total requests") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -406,7 +406,7 @@ fun TestRegistryConflictsNamespaceConstLabelsAndRender(t: ^testing.Test) {
 	let active = match reg.Gauge("active_conns", "Active connections") {
 		.Ok(g) => g
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -424,14 +424,14 @@ fun TestHttpExporterAndConcurrentUpdates(t: ^testing.Test) {
 	let hits = match reg.Counter("worker_hits_total", "Concurrent worker hits") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let lat = match reg.Histogram("worker_latency_seconds", "Worker latency", [0.01, 0.1]) {
 		.Ok(h) => h
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -486,7 +486,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let reg = match Registry.WithConstLabels(["cluster": "eu-1"]) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -494,7 +494,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let c = match Counter.New("jobs_processed_total", "Jobs processed") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -515,7 +515,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let badG = match Gauge.New("bad_gauge", "Colliding gauge") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -526,7 +526,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let badH = match Histogram.New("bad_hist", "Colliding histogram", [1.0]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -535,7 +535,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let badS = match Summary.New("bad_summary", "Colliding summary", [0.5]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -550,7 +550,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let leReg = match Registry.WithConstLabels(["le": "custom"]) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -569,7 +569,7 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let qReg = match Registry.WithConstLabels(["quantile": "custom"]) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -588,14 +588,14 @@ fun TestStandaloneRegistrationResetAndLabelInjectionSafety(t: ^testing.Test) {
 	let rc = match Counter.New("reset_counter_total", "Resettable counter") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let lc = match rc.WithLabels(["worker": "alpha"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -640,7 +640,7 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	let h1 = match reg.Histogram("op_seconds", "Op duration", [1.0, 0.1]) {
 		.Ok(h) => h
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -648,7 +648,7 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	let h2 = match reg.Histogram("op_seconds", "Op duration", [0.1, 1.0, 0.1]) {
 		.Ok(h) => h
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -664,7 +664,7 @@ fun TestBucketGeneratorsConfigConflictsAndHttpWireRoundTrip(t: ^testing.Test) {
 	let s1 = match reg.Summary("op_summary", "Op summary", [0.0, 0.5, 1.0]) {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -723,7 +723,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let ls = match LabelSet.New(["method": "GET", "status": "200"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -737,7 +737,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let c = match Counter.New("sets_requests_total", "Requests with LabelSet") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -749,7 +749,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let lc = match c.WithLabelSet(ls) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -762,7 +762,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let g = match Gauge.New("sets_inflight", "In-flight gauge") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -775,7 +775,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let lg = match g.WithLabelSet(ls) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -786,7 +786,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let h = match Histogram.New("sets_latency_seconds", "Latency", [0.1, 0.5, 1.0]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -797,7 +797,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let lh = match h.WithLabelSet(ls) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -807,7 +807,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let badLe = match LabelSet.New(["le": "1"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -822,7 +822,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let s = match Summary.New("sets_rpc_seconds", "RPC latency", [0.5, 0.9]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -834,7 +834,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let lsum = match s.WithLabelSet(ls) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -844,7 +844,7 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let badQuantile = match LabelSet.New(["quantile": "0.5"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -858,21 +858,21 @@ fun TestLabelSetPrevalidationAndSetAPIs(t: ^testing.Test) {
 	let regConst = match Registry.WithConstLabels(["env": "prod"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let cConst = match regConst.Counter("sets_const_counter_total", "Const") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let conflictSet = match LabelSet.New(["env": "staging"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -899,7 +899,7 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	let defaultS = match Summary.New("default_cap_summary", "Default cap", [0.5]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -909,7 +909,7 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	let s = match Summary.NewWithMaxSamples("capped_summary", "Capped", [0.0, 0.5, 1.0], 5) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -935,7 +935,7 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	let lsA = match LabelSet.New(["worker": "a"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -952,7 +952,7 @@ fun TestSummarySampleCapReservoirAndReservedLabels(t: ^testing.Test) {
 	let nanS = match Summary.NewWithMaxSamples("nan_summary", "NaN", [0.5], 4) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -991,7 +991,7 @@ fun TestSummaryReservoirRngUniformityAndLazySortedCache(t: ^testing.Test) {
 	let s = match Summary.NewWithMaxSamples("rng_reservoir_summary", "Reservoir", [0.0, 0.5, 1.0], 16) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1022,28 +1022,28 @@ fun TestLargeDeterministicOrderingAndHeapSort(t: ^testing.Test) {
 	let c = match Counter.New("heap_counter_total", "Heap counter") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let g = match Gauge.New("heap_gauge", "Heap gauge") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let h = match Histogram.New("heap_hist_seconds", "Heap hist", [0.1, 1.0]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let s = match Summary.New("heap_summary_seconds", "Heap summary", [0.5, 0.9]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1096,35 +1096,35 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 	let reg = match Registry.WithConstLabels(["empty": ""]) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let c = match Counter.New("attach_empty_counter_total", "Attach empty counter") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let g = match Gauge.New("attach_empty_gauge", "Attach empty gauge") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let h = match Histogram.New("attach_empty_hist_seconds", "Attach empty hist", [1.0]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let s = match Summary.New("attach_empty_summary_seconds", "Attach empty summary", [0.5]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1157,12 +1157,18 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 		.None => {}
 	}
 	match FindConstLabelConflict(["env": "prod"], pairs) {
-		.Some(msg) => t.Equal(msg, "prometheus: label \"env\" conflicts with registry constant label")
+		.Some(err) => {
+			t.Equal(err.kind, PromErrorKind.Conflict)
+			t.Equal(err.message, "prometheus: label \"env\" conflicts with registry constant label")
+		}
 		.None => t.Assert(false)
 	}
 	match ResolveAttachedConstLabels([:], [], ["le": "x"], "le", "") {
 		.Ok(_) => t.Assert(false)
-		.Err(e) => t.Equal(e, "")
+		.Err(e) => {
+			t.Equal(e.kind, PromErrorKind.InvalidInput)
+			t.Equal(e.message, "")
+		}
 	}
 
 	// An empty reserved error message is a real error, not an empty-string sentinel success.
@@ -1180,7 +1186,10 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 	}, "le", "")
 	match attachRes {
 		.Ok(_) => t.Assert(false)
-		.Err(e) => t.Equal(e, "")
+		.Err(e) => {
+			t.Equal(e.kind, PromErrorKind.InvalidInput)
+			t.Equal(e.message, "")
+		}
 	}
 	let seenConst = box StrMapSlot{ val: [:] }
 	mu.With((st) => {
@@ -1192,14 +1201,17 @@ fun TestAttachConstLabelsSentinelAndEmptyMessages(t: ^testing.Test) {
 	let c2 = match Counter.New("attach_conflict_total", "Attach conflict") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	t.Assert(!IsErrUnit(c2.AddWith(["env": "staging"], 1.0)))
 	match c2.AttachConstLabels(["env": "prod"]) {
 		.Ok(_) => t.Assert(false)
-		.Err(e) => t.Equal(e, "prometheus: label \"env\" conflicts with registry constant label")
+		.Err(e) => {
+			t.Equal(e.kind, PromErrorKind.Conflict)
+			t.Equal(e.message, "prometheus: label \"env\" conflicts with registry constant label")
+		}
 	}
 	t.Assert(!c2.Render().Contains("env=\"prod\""))
 	t.Assert(!IsErrUnit(c2.AttachConstLabels(["region": "eu"])))
@@ -1226,7 +1238,7 @@ fun LargeTestSeriesIndex(i: I64, reverse: Bool) -> I64 {
 	}
 }
 
-fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! String {
+fun PopulateLargeRegistry(reg: Registry, reverse: Bool) -> Unit ! PromError {
 	var jj = 0
 	for jj < 6 {
 		let j = if reverse { 5 - jj } else { jj }
@@ -1298,28 +1310,28 @@ fun TestLargeRegistryRenderDeterministicAndEscaped(t: ^testing.Test) {
 	let regA = match Registry.WithOptions("mega_app", constLabels) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let regB = match Registry.WithOptions("mega_app", constLabels) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	match PopulateLargeRegistry(regA, false) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	match PopulateLargeRegistry(regB, true) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1390,7 +1402,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let defC = match Counter.New("cap_default_counter_total", "Default cap") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1410,7 +1422,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let defG = match Gauge.New("cap_default_gauge", "Default cap") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1423,7 +1435,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let defH = match Histogram.New("cap_default_hist_seconds", "Default cap", [0.1]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1436,7 +1448,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let defS = match Summary.New("cap_default_summary_seconds", "Default cap", [0.5]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1450,14 +1462,14 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let instanceC = match Counter.New("cap_instance_counter_total", "Instance cap") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let configuredC = match instanceC.WithMaxSeries(1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1469,7 +1481,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let rejectedLabels = match LabelSet.New(["id": "c"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1478,7 +1490,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let c = match Counter.NewWithMaxSeries("cap_counter_total", "Capped counter", 2) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1508,7 +1520,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let g = match Gauge.NewWithMaxSeries("cap_gauge", "Capped gauge", 2) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1532,7 +1544,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let h = match Histogram.NewWithMaxSeries("cap_hist_seconds", "Capped hist", [0.1, 1.0], 2) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1556,7 +1568,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let s = match Summary.NewWithMaxSeries("cap_summary_seconds", "Capped summary", [0.5, 0.9], 2) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1580,7 +1592,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let unitC = match Counter.NewWithMaxSeries("cap_unit_counter_total", "Unit reject", 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1600,7 +1612,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let unitG = match Gauge.NewWithMaxSeries("cap_unit_gauge", "Unit reject", 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1615,7 +1627,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let unitH = match Histogram.NewWithMaxSeries("cap_unit_hist_seconds", "Unit reject", [0.1], 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1630,7 +1642,7 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let unitS = match Summary.NewWithMaxSeries("cap_unit_summary_seconds", "Unit reject", [0.5], 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1646,14 +1658,14 @@ fun TestSeriesCardinalityLimitRejectsNewSeriesSafely(t: ^testing.Test) {
 	let boundC = match Counter.NewWithMaxSeries("cap_bound_counter_total", "Bound reject", 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
 	let boundA = match boundC.WithLabels(["id": "a"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1672,7 +1684,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let c = match Counter.NewWithMaxSeries("del_counter_total", "Delete counter", 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1691,7 +1703,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let g = match Gauge.NewWithMaxSeries("del_gauge", "Delete gauge", 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1710,7 +1722,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let h = match Histogram.NewWithMaxSeries("del_hist_seconds", "Delete hist", [0.1, 1.0], 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1729,7 +1741,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let s = match Summary.NewWithMaxSeries("del_summary_seconds", "Delete summary", [0.5], 1) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1748,7 +1760,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let setB = match LabelSet.New(["id": "b"]) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1760,7 +1772,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let mc = match Counter.NewWithMaxSeries("del_mid_counter_total", "Mid delete", 3) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1783,7 +1795,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let mh = match Histogram.NewWithMaxSeries("del_mid_hist_seconds", "Mid delete", [0.1], 3) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1806,7 +1818,7 @@ fun TestDeleteLabelValuesAllowsReplacementAndExcludesRender(t: ^testing.Test) {
 	let ms = match Summary.NewWithMaxSeries("del_mid_summary_seconds", "Mid delete", [0.5], 3) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1873,7 +1885,7 @@ fun TestStdHttpV2BindServeOneExporterEndpoint(t: ^testing.Test) {
 	let c = match reg.Counter("http_requests_total", "Total HTTP requests") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -1935,6 +1947,57 @@ fun TestStdHttpV2BindServeOneExporterEndpoint(t: ^testing.Test) {
 	t.Assert(rawResp.Contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"), "missing content type")
 	t.Assert(rawResp.EndsWith("\r\n\r\n# HELP http_requests_total Total HTTP requests\n# TYPE http_requests_total counter\nhttp_requests_total 3\n"), "unexpected metrics body: " + rawResp)
 	t.Equal(srv.LocalAddr().ToString(), bound.ToString())
+}
+
+@Test
+fun TestPromErrorKindsAndFormatting(t: ^testing.Test) {
+	// InvalidInput
+	match ValidateMetricName("1bad") {
+		.Ok(_) => t.Fail("expected InvalidInput for invalid metric name")
+		.Err(e) => {
+			t.Assert(e.kind == PromErrorKind.InvalidInput)
+			t.Assert(e.ToString().StartsWith("InvalidInput: "))
+			t.Equal(e, PromError.New(.InvalidInput, e.message))
+		}
+	}
+	// InvalidConfig
+	match Counter.NewWithMaxSeries("cfg_test_total", "help", 0) {
+		.Ok(_) => t.Fail("expected InvalidConfig for maxSeries=0")
+		.Err(e) => {
+			t.Assert(e.kind == PromErrorKind.InvalidConfig)
+			t.Assert(e.ToString().StartsWith("InvalidConfig: "))
+		}
+	}
+	// LimitExceeded
+	let c = match Counter.NewWithMaxSeries("lim_test_total", "help", 1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = c.IncWith(["a": "1"])
+	match c.IncWith(["a": "2"]) {
+		.Ok(_) => t.Fail("expected LimitExceeded")
+		.Err(e) => {
+			t.Assert(e.kind == PromErrorKind.LimitExceeded)
+			t.Assert(e.ToString().StartsWith("LimitExceeded: "))
+		}
+	}
+	// Conflict
+	let reg = Registry.New()
+	_ = reg.Counter("dup_metric", "help")
+	match reg.Gauge("dup_metric", "help") {
+		.Ok(_) => t.Fail("expected Conflict")
+		.Err(e) => {
+			t.Assert(e.kind == PromErrorKind.Conflict)
+			t.Assert(e.ToString().StartsWith("Conflict: "))
+		}
+	}
+	// Eq & ToString on Internal
+	t.Assert(PromErrorKind.Internal == PromErrorKind.Internal)
+	t.Assert(PromErrorKind.Internal != PromErrorKind.Conflict)
+	t.Equal(PromErrorKind.Internal.ToString(), "Internal")
 }
 
 fun FindSubstr(hay: String, needle: String) -> I64 {

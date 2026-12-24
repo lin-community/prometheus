@@ -4,41 +4,41 @@ import std.http
 
 def Summary {
 	/// Creates a standalone `Summary` with sorted, deduplicated quantile objectives in `[0.0, 1.0]`.
-	pub fun New(name: String, help: String, quantiles: List[F64]) -> Summary ! String {
+	pub fun New(name: String, help: String, quantiles: List[F64]) -> Summary ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Summary.NewWithConst(name, help, quantiles, emptyConst)
 	}
 
 	/// Creates a standalone `Summary` capturing at most `maxSamples` retained samples per series via reservoir sampling.
-	pub fun NewWithMaxSamples(name: String, help: String, quantiles: List[F64], maxSamples: I64) -> Summary ! String {
+	pub fun NewWithMaxSamples(name: String, help: String, quantiles: List[F64], maxSamples: I64) -> Summary ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Summary.NewWithConstAndLimits(name, help, quantiles, emptyConst, maxSamples, DEFAULT_MAX_SERIES)
 	}
 
 	/// Creates a standalone `Summary` with an explicit maximum series cardinality.
-	pub fun NewWithMaxSeries(name: String, help: String, quantiles: List[F64], maxSeries: I64) -> Summary ! String {
+	pub fun NewWithMaxSeries(name: String, help: String, quantiles: List[F64], maxSeries: I64) -> Summary ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Summary.NewWithConstAndLimits(name, help, quantiles, emptyConst, DEFAULT_SUMMARY_MAX_SAMPLES, maxSeries)
 	}
 
 	/// Creates a standalone `Summary` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
 
-	pub fun WithDefaultQuantiles(name: String, help: String) -> Summary ! String {
+	pub fun WithDefaultQuantiles(name: String, help: String) -> Summary ! PromError {
 		Summary.New(name, help, DefaultQuantiles())
 	}
 
-	fun NewWithConst(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String]) -> Summary ! String {
+	fun NewWithConst(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String]) -> Summary ! PromError {
 		Summary.NewWithConstAndLimits(name, help, quantiles, constLabels, DEFAULT_SUMMARY_MAX_SAMPLES, DEFAULT_MAX_SERIES)
 	}
 
-	fun NewWithConstAndLimits(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String], maxSamples: I64, maxSeries: I64) -> Summary ! String {
+	fun NewWithConstAndLimits(name: String, help: String, quantiles: List[F64], constLabels: Map[String, String], maxSamples: I64, maxSeries: I64) -> Summary ! PromError {
 		_ = try ValidateMetricName(name)
 		_ = try ValidateMaxSeries(maxSeries)
 		if constLabels.Has("quantile") {
-			return .Err("prometheus: constant label \"quantile\" is reserved for summary quantiles")
+			return .Err(PromError.New(.InvalidInput, RESERVED_QUANTILE_ERR))
 		}
 		if maxSamples <= 0 {
-			return .Err("prometheus: summary maxSamples must be positive")
+			return .Err(PromError.New(.InvalidConfig, "prometheus: summary maxSamples must be positive"))
 		}
 		let normQuantiles = try NormalizeSummaryQuantiles(quantiles)
 		let cloned = CloneMap(constLabels)
@@ -126,7 +126,7 @@ def Summary {
 
 	/// Configures the maximum number of distinct series retained by this summary and returns it.
 	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
-	pub fun WithMaxSeries(self, maxSeries: I64) -> Summary ! String {
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Summary ! PromError {
 		_ = try ValidateMaxSeries(maxSeries)
 		self.mu.With((st) => {
 			var cur = *st
@@ -227,26 +227,28 @@ def Summary {
 
 	/// Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"quantile"` collision).
 
-	pub fun ObserveWith(self, labels: Map[String, String], v: F64) -> Unit ! String {
+	pub fun ObserveWith(self, labels: Map[String, String], v: F64) -> Unit ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_SUMMARY, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !SummaryEnsureOrObserveLocked(var cur, key, pairs, true, v) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
@@ -280,24 +282,26 @@ def Summary {
 
 	/// Records observation `v` in the series identified by a pre-validated `LabelSet`.
 
-	pub fun ObserveWithSet(self, labels: LabelSet, v: F64) -> Unit ! String {
-		let errCell = box StrSlot{ val: "" }
+	pub fun ObserveWithSet(self, labels: LabelSet, v: F64) -> Unit ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_SUMMARY, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
@@ -347,24 +351,26 @@ def Summary {
 
 	/// Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledSummary`.
 
-	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledSummary ! String {
-		let errCell = box StrSlot{ val: "" }
+	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledSummary ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_SUMMARY, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !SummaryEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledSummary{ summary: self; seriesKey: labels.key; pairs: labels.pairs })
 	}
 
@@ -392,26 +398,28 @@ def Summary {
 
 	/// Validates `labels` (rejecting `"quantile"` collision), initializes the series if absent, and returns a `LabeledSummary`.
 
-	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledSummary ! String {
+	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledSummary ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_SUMMARY, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !SummaryEnsureOrObserveLocked(var cur, key, pairs, false, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledSummary{ summary: self; seriesKey: key; pairs: pairs })
 	}
 
@@ -426,7 +434,7 @@ def Summary {
 		})
 	}
 
-	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
+	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! PromError {
 		AttachConstLabelsShared[SummaryInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
 			st.constPairs = CanonicalLabelPairs(merged)
@@ -531,7 +539,7 @@ pub struct Registry {
 	mu: Mutex[RegistryInner]
 }
 
-fun QualifyMetricName(namespace: String, name: String) -> String ! String {
+fun QualifyMetricName(namespace: String, name: String) -> String ! PromError {
 	_ = try ValidateMetricName(name)
 	if namespace.Len() == 0 { return .Ok(name) }
 	let last = namespace.ByteAt(namespace.Len() - 1)

@@ -154,32 +154,32 @@ fun RenderHistogramToBuilder(histogram: Histogram, sb: StringBuilder) {
 
 def Histogram {
 	/// Creates a standalone `Histogram` with sorted, deduplicated finite upper bounds.
-	pub fun New(name: String, help: String, buckets: List[F64]) -> Histogram ! String {
+	pub fun New(name: String, help: String, buckets: List[F64]) -> Histogram ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Histogram.NewWithConst(name, help, buckets, emptyConst)
 	}
 
 	/// Creates a standalone `Histogram` with sorted bounds and an explicit maximum series cardinality.
-	pub fun NewWithMaxSeries(name: String, help: String, buckets: List[F64], maxSeries: I64) -> Histogram ! String {
+	pub fun NewWithMaxSeries(name: String, help: String, buckets: List[F64], maxSeries: I64) -> Histogram ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Histogram.NewWithConstAndMaxSeries(name, help, buckets, emptyConst, maxSeries)
 	}
 
 	/// Creates a standalone `Histogram` using `DefaultBuckets()`.
 
-	pub fun WithDefaultBuckets(name: String, help: String) -> Histogram ! String {
+	pub fun WithDefaultBuckets(name: String, help: String) -> Histogram ! PromError {
 		Histogram.New(name, help, DefaultBuckets())
 	}
 
-	fun NewWithConst(name: String, help: String, buckets: List[F64], constLabels: Map[String, String]) -> Histogram ! String {
+	fun NewWithConst(name: String, help: String, buckets: List[F64], constLabels: Map[String, String]) -> Histogram ! PromError {
 		Histogram.NewWithConstAndMaxSeries(name, help, buckets, constLabels, DEFAULT_MAX_SERIES)
 	}
 
-	fun NewWithConstAndMaxSeries(name: String, help: String, buckets: List[F64], constLabels: Map[String, String], maxSeries: I64) -> Histogram ! String {
+	fun NewWithConstAndMaxSeries(name: String, help: String, buckets: List[F64], constLabels: Map[String, String], maxSeries: I64) -> Histogram ! PromError {
 		_ = try ValidateMetricName(name)
 		_ = try ValidateMaxSeries(maxSeries)
 		if constLabels.Has("le") {
-			return .Err("prometheus: constant label \"le\" is reserved for histogram buckets")
+			return .Err(PromError.New(.InvalidInput, RESERVED_LE_ERR))
 		}
 		let bounds = try NormalizeHistogramBounds(buckets)
 		let cloned = CloneMap(constLabels)
@@ -229,7 +229,7 @@ def Histogram {
 
 	/// Configures the maximum number of distinct series retained by this histogram and returns it.
 	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
-	pub fun WithMaxSeries(self, maxSeries: I64) -> Histogram ! String {
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Histogram ! PromError {
 		_ = try ValidateMaxSeries(maxSeries)
 		self.mu.With((st) => {
 			var cur = *st
@@ -323,26 +323,28 @@ def Histogram {
 
 	/// Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"le"` collision).
 
-	pub fun ObserveWith(self, labels: Map[String, String], v: F64) -> Unit ! String {
+	pub fun ObserveWith(self, labels: Map[String, String], v: F64) -> Unit ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_HISTOGRAM, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !HistogramEnsureOrObserveLocked(var cur, key, pairs, true, v) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
@@ -376,24 +378,26 @@ def Histogram {
 
 	/// Records observation `v` in the series identified by a pre-validated `LabelSet`.
 
-	pub fun ObserveWithSet(self, labels: LabelSet, v: F64) -> Unit ! String {
-		let errCell = box StrSlot{ val: "" }
+	pub fun ObserveWithSet(self, labels: LabelSet, v: F64) -> Unit ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_HISTOGRAM, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !HistogramEnsureOrObserveLocked(var cur, labels.key, labels.pairs, true, v) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
@@ -423,49 +427,53 @@ def Histogram {
 
 	/// Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledHistogram`.
 
-	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledHistogram ! String {
-		let errCell = box StrSlot{ val: "" }
+	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledHistogram ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_HISTOGRAM, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !HistogramEnsureOrObserveLocked(var cur, labels.key, labels.pairs, false, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledHistogram{ histogram: self; seriesKey: labels.key; pairs: labels.pairs })
 	}
 
 	/// Validates `labels` (rejecting `"le"` collision), initializes the series if absent, and returns a `LabeledHistogram`.
 
-	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledHistogram ! String {
+	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledHistogram ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_HISTOGRAM, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !HistogramEnsureOrObserveLocked(var cur, key, pairs, false, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledHistogram{ histogram: self; seriesKey: key; pairs: pairs })
 	}
 
@@ -480,7 +488,7 @@ def Histogram {
 		})
 	}
 
-	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
+	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! PromError {
 		AttachConstLabelsShared[HistogramInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
 			st.constPairs = CanonicalLabelPairs(merged)

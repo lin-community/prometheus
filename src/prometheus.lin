@@ -22,21 +22,19 @@ pub const DEFAULT_MAX_SERIES: I64 = 10000
 
 const MAX_SERIES_POSITIVE_ERR: String = "prometheus: max series must be positive"
 
-fun SeriesLimitError(maxSeries: I64) -> String {
-	"prometheus: series cardinality limit exceeded (max " + maxSeries.ToString() + ")"
+fun SeriesLimitError(maxSeries: I64) -> PromError {
+	PromError.New(.LimitExceeded, "prometheus: series cardinality limit exceeded (max " + maxSeries.ToString() + ")")
 }
 
-fun ValidateMaxSeries(maxSeries: I64) -> Unit ! String {
-	if maxSeries <= 0 { return .Err(MAX_SERIES_POSITIVE_ERR) }
+fun ValidateMaxSeries(maxSeries: I64) -> Unit ! PromError {
+	if maxSeries <= 0 {
+		return .Err(PromError.New(.InvalidConfig, MAX_SERIES_POSITIVE_ERR))
+	}
 	.Ok(.())
 }
 
 struct StrSlot {
 	val: String
-}
-
-struct OptStrSlot {
-	val: ?String
 }
 
 struct F64Slot {
@@ -177,15 +175,17 @@ fun IsLabelContByte(b: U8) -> Bool {
 }
 
 /// Validates a Prometheus metric name against `[a-zA-Z_:][a-zA-Z0-9_:]*`.
-pub fun ValidateMetricName(name: String) -> Unit ! String {
-	if name.Len() == 0 { return .Err("prometheus: metric name must not be empty") }
+pub fun ValidateMetricName(name: String) -> Unit ! PromError {
+	if name.Len() == 0 {
+		return .Err(PromError.New(.InvalidInput, "prometheus: metric name must not be empty"))
+	}
 	if !IsMetricStartByte(name.ByteAt(0)) {
-		return .Err("prometheus: invalid metric name \"" + name + "\" (must match [a-zA-Z_:][a-zA-Z0-9_:]*)")
+		return .Err(PromError.New(.InvalidInput, "prometheus: invalid metric name \"" + name + "\" (must match [a-zA-Z_:][a-zA-Z0-9_:]*)"))
 	}
 	var i = 1
 	for i < name.Len() {
 		if !IsMetricContByte(name.ByteAt(i)) {
-			return .Err("prometheus: invalid metric name \"" + name + "\" (must match [a-zA-Z_:][a-zA-Z0-9_:]*)")
+			return .Err(PromError.New(.InvalidInput, "prometheus: invalid metric name \"" + name + "\" (must match [a-zA-Z_:][a-zA-Z0-9_:]*)"))
 		}
 		i += 1
 	}
@@ -193,18 +193,20 @@ pub fun ValidateMetricName(name: String) -> Unit ! String {
 }
 
 /// Validates a Prometheus label name against `[a-zA-Z_][a-zA-Z0-9_]*` and rejects the reserved `__` prefix.
-pub fun ValidateLabelName(name: String) -> Unit ! String {
-	if name.Len() == 0 { return .Err("prometheus: label name must not be empty") }
+pub fun ValidateLabelName(name: String) -> Unit ! PromError {
+	if name.Len() == 0 {
+		return .Err(PromError.New(.InvalidInput, "prometheus: label name must not be empty"))
+	}
 	if !IsLabelStartByte(name.ByteAt(0)) {
-		return .Err("prometheus: invalid label name \"" + name + "\" (must match [a-zA-Z_][a-zA-Z0-9_]*)")
+		return .Err(PromError.New(.InvalidInput, "prometheus: invalid label name \"" + name + "\" (must match [a-zA-Z_][a-zA-Z0-9_]*)"))
 	}
 	if name.Len() >= 2 && name.ByteAt(0) == b'_' && name.ByteAt(1) == b'_' {
-		return .Err("prometheus: label name \"" + name + "\" uses reserved \"__\" prefix")
+		return .Err(PromError.New(.InvalidInput, "prometheus: label name \"" + name + "\" uses reserved \"__\" prefix"))
 	}
 	var i = 1
 	for i < name.Len() {
 		if !IsLabelContByte(name.ByteAt(i)) {
-			return .Err("prometheus: invalid label name \"" + name + "\" (must match [a-zA-Z_][a-zA-Z0-9_]*)")
+			return .Err(PromError.New(.InvalidInput, "prometheus: invalid label name \"" + name + "\" (must match [a-zA-Z_][a-zA-Z0-9_]*)"))
 		}
 		i += 1
 	}
@@ -277,12 +279,12 @@ pub fun DefaultBuckets() -> List[F64] {
 }
 
 /// Generates `count` linear histogram upper bounds starting at `start` and increasing by `width`.
-pub fun LinearBuckets(start: F64, width: F64, count: I64) -> List[F64] ! String {
+pub fun LinearBuckets(start: F64, width: F64, count: I64) -> List[F64] ! PromError {
 	if count <= 0 {
-		return .Err("prometheus: LinearBuckets count must be positive")
+		return .Err(PromError.New(.InvalidInput, "prometheus: LinearBuckets count must be positive"))
 	}
 	if IsNaN(start) || IsInf(start) || IsNaN(width) || IsInf(width) || width <= 0.0 {
-		return .Err("prometheus: LinearBuckets requires finite start and positive width")
+		return .Err(PromError.New(.InvalidInput, "prometheus: LinearBuckets requires finite start and positive width"))
 	}
 	let out = List[F64].WithCapacity(count)
 	var i = 0
@@ -294,15 +296,15 @@ pub fun LinearBuckets(start: F64, width: F64, count: I64) -> List[F64] ! String 
 }
 
 /// Generates `count` exponential histogram upper bounds starting at `start` (`> 0`) multiplied by `factor` (`> 1`).
-pub fun ExponentialBuckets(start: F64, factor: F64, count: I64) -> List[F64] ! String {
+pub fun ExponentialBuckets(start: F64, factor: F64, count: I64) -> List[F64] ! PromError {
 	if count <= 0 {
-		return .Err("prometheus: ExponentialBuckets count must be positive")
+		return .Err(PromError.New(.InvalidInput, "prometheus: ExponentialBuckets count must be positive"))
 	}
 	if IsNaN(start) || IsInf(start) || start <= 0.0 {
-		return .Err("prometheus: ExponentialBuckets start must be finite and > 0")
+		return .Err(PromError.New(.InvalidInput, "prometheus: ExponentialBuckets start must be finite and > 0"))
 	}
 	if IsNaN(factor) || IsInf(factor) || factor <= 1.0 {
-		return .Err("prometheus: ExponentialBuckets factor must be finite and > 1")
+		return .Err(PromError.New(.InvalidInput, "prometheus: ExponentialBuckets factor must be finite and > 1"))
 	}
 	let out = List[F64].WithCapacity(count)
 	var cur = start
@@ -427,22 +429,22 @@ fun CloneF64List(src: List[F64]) -> List[F64] {
 	dst
 }
 
-fun ValidateLabelSetForKind(labels: Map[String, String], kind: I64, constLabels: Map[String, String]) -> Unit ! String {
+fun ValidateLabelSetForKind(labels: Map[String, String], kind: I64, constLabels: Map[String, String]) -> Unit ! PromError {
 	for k, _ in labels {
 		if kind == KIND_HISTOGRAM && k == "le" {
-			return .Err("prometheus: label \"le\" is reserved for histogram buckets")
+			return .Err(PromError.New(.InvalidInput, "prometheus: label \"le\" is reserved for histogram buckets"))
 		}
 		if kind == KIND_SUMMARY && k == "quantile" {
-			return .Err("prometheus: label \"quantile\" is reserved for summary quantiles")
+			return .Err(PromError.New(.InvalidInput, "prometheus: label \"quantile\" is reserved for summary quantiles"))
 		}
 		if constLabels.Has(k) {
-			return .Err("prometheus: label \"" + k + "\" conflicts with registry constant label")
+			return .Err(PromError.New(.Conflict, "prometheus: label \"" + k + "\" conflicts with registry constant label"))
 		}
 	}
 	.Ok(.())
 }
 
-fun ValidateLabelsForKind(labels: Map[String, String], kind: I64, constLabels: Map[String, String]) -> Unit ! String {
+fun ValidateLabelsForKind(labels: Map[String, String], kind: I64, constLabels: Map[String, String]) -> Unit ! PromError {
 	for k, _ in labels {
 		_ = try ValidateLabelName(k)
 	}
@@ -512,7 +514,7 @@ fun EncodeSeriesKey(pairs: List[LabelPair]) -> String {
 
 def LabelSet {
 	/// Validates all label names and caches canonical label pairs and the series key.
-	pub fun New(labels: Map[String, String]) -> LabelSet ! String {
+	pub fun New(labels: Map[String, String]) -> LabelSet ! PromError {
 		for k, _ in labels {
 			_ = try ValidateLabelName(k)
 		}

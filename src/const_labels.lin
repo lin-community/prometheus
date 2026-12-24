@@ -4,22 +4,22 @@ import std.http
 
 def Counter {
 	/// Creates a standalone `Counter` after validating `name`.
-	pub fun New(name: String, help: String) -> Counter ! String {
+	pub fun New(name: String, help: String) -> Counter ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Counter.NewWithConstAndMaxSeries(name, help, emptyConst, DEFAULT_MAX_SERIES)
 	}
 
 	/// Creates a standalone `Counter` with an explicit maximum series cardinality.
-	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Counter ! String {
+	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Counter ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Counter.NewWithConstAndMaxSeries(name, help, emptyConst, maxSeries)
 	}
 
-	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Counter ! String {
+	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Counter ! PromError {
 		Counter.NewWithConstAndMaxSeries(name, help, constLabels, DEFAULT_MAX_SERIES)
 	}
 
-	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Counter ! String {
+	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Counter ! PromError {
 		_ = try ValidateMetricName(name)
 		_ = try ValidateMaxSeries(maxSeries)
 		let cloned = CloneMap(constLabels)
@@ -58,7 +58,7 @@ def Counter {
 
 	/// Configures the maximum number of distinct series retained by this counter and returns it.
 	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
-	pub fun WithMaxSeries(self, maxSeries: I64) -> Counter ! String {
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Counter ! PromError {
 		_ = try ValidateMaxSeries(maxSeries)
 		self.mu.With((st) => {
 			var cur = *st
@@ -128,21 +128,23 @@ def Counter {
 
 	/// Adds non-negative `delta` to the unlabeled counter series. Rejects negative `delta` and `NaN`.
 
-	pub fun Add(self, delta: F64) -> Unit ! String {
+	pub fun Add(self, delta: F64) -> Unit ! PromError {
 		if IsNaN(delta) || delta < 0.0 {
-			return .Err("prometheus: counter delta must be non-negative and non-NaN")
+			return .Err(PromError.New(.InvalidInput, "prometheus: counter delta must be non-negative and non-NaN"))
 		}
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			var cur = *st
 			let emptyPairs: List[LabelPair] = []
 			if !CounterAddSeriesLocked(var cur, "", emptyPairs, delta) {
-				errCell.val = SeriesLimitError(st.maxSeries)
+				errCell.val = .Some(SeriesLimitError(st.maxSeries))
 				return
 			}
 			*st = cur
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
@@ -160,35 +162,37 @@ def Counter {
 
 	/// Increments the series identified by `labels` by `1`, validating all label names.
 
-	pub fun IncWith(self, labels: Map[String, String]) -> Unit ! String {
+	pub fun IncWith(self, labels: Map[String, String]) -> Unit ! PromError {
 		self.AddWith(labels, 1.0)
 	}
 
 	/// Adds non-negative `delta` to the series identified by `labels`. Rejects invalid label names, negative `delta`, or `NaN`.
 
-	pub fun AddWith(self, labels: Map[String, String], delta: F64) -> Unit ! String {
+	pub fun AddWith(self, labels: Map[String, String], delta: F64) -> Unit ! PromError {
 		if IsNaN(delta) || delta < 0.0 {
-			return .Err("prometheus: counter delta must be non-negative and non-NaN")
+			return .Err(PromError.New(.InvalidInput, "prometheus: counter delta must be non-negative and non-NaN"))
 		}
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_COUNTER, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !CounterAddSeriesLocked(var cur, key, pairs, delta) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
@@ -208,33 +212,35 @@ def Counter {
 
 	/// Adds non-negative `delta` to the series identified by a pre-validated `LabelSet`.
 
-	pub fun AddWithSet(self, labels: LabelSet, delta: F64) -> Unit ! String {
+	pub fun AddWithSet(self, labels: LabelSet, delta: F64) -> Unit ! PromError {
 		if IsNaN(delta) || delta < 0.0 {
-			return .Err("prometheus: counter delta must be non-negative and non-NaN")
+			return .Err(PromError.New(.InvalidInput, "prometheus: counter delta must be non-negative and non-NaN"))
 		}
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_COUNTER, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !CounterAddSeriesLocked(var cur, labels.key, labels.pairs, delta) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
 	/// Increments the series identified by a pre-validated `LabelSet` by `1`.
 
-	pub fun IncWithSet(self, labels: LabelSet) -> Unit ! String {
+	pub fun IncWithSet(self, labels: LabelSet) -> Unit ! PromError {
 		self.AddWithSet(labels, 1.0)
 	}
 
@@ -252,49 +258,53 @@ def Counter {
 
 	/// Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledCounter`.
 
-	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledCounter ! String {
-		let errCell = box StrSlot{ val: "" }
+	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledCounter ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_COUNTER, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !CounterAddSeriesLocked(var cur, labels.key, labels.pairs, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledCounter{ counter: self; seriesKey: labels.key; pairs: labels.pairs })
 	}
 
 	/// Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledCounter` handle.
 
-	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledCounter ! String {
+	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledCounter ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_COUNTER, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !CounterAddSeriesLocked(var cur, key, pairs, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledCounter{ counter: self; seriesKey: key; pairs: pairs })
 	}
 
@@ -309,7 +319,7 @@ def Counter {
 		})
 	}
 
-	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
+	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! PromError {
 		AttachConstLabelsShared[CounterInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
 			st.constPairs = CanonicalLabelPairs(merged)
@@ -337,20 +347,22 @@ def LabeledCounter {
 
 	/// Adds non-negative `delta` to this bound counter series. Rejects negative `delta` and `NaN`.
 
-	pub fun Add(self, delta: F64) -> Unit ! String {
+	pub fun Add(self, delta: F64) -> Unit ! PromError {
 		if IsNaN(delta) || delta < 0.0 {
-			return .Err("prometheus: counter delta must be non-negative and non-NaN")
+			return .Err(PromError.New(.InvalidInput, "prometheus: counter delta must be non-negative and non-NaN"))
 		}
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.counter.mu.With((st) => {
 			var cur = *st
 			if !CounterAddSeriesLocked(var cur, self.seriesKey, self.pairs, delta) {
-				errCell.val = SeriesLimitError(st.maxSeries)
+				errCell.val = .Some(SeriesLimitError(st.maxSeries))
 				return
 			}
 			*st = cur
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 

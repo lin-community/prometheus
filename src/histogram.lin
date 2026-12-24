@@ -44,13 +44,13 @@ pub struct LabeledSummary {
 	pairs: List[LabelPair]
 }
 
-fun NormalizeSummaryQuantiles(rawQuantiles: List[F64]) -> List[F64] ! String {
+fun NormalizeSummaryQuantiles(rawQuantiles: List[F64]) -> List[F64] ! PromError {
 	var valid = List[F64].WithCapacity(rawQuantiles.Len())
 	var i = 0
 	for i < rawQuantiles.Len() {
 		let q = rawQuantiles[i]
 		if IsNaN(q) || q < 0.0 || q > 1.0 {
-			return .Err("prometheus: summary quantile objective must be within [0.0, 1.0]")
+			return .Err(PromError.New(.InvalidInput, "prometheus: summary quantile objective must be within [0.0, 1.0]"))
 		}
 		let norm = if q == 0.0 { 0.0 } else { q }
 		valid.Push(norm)

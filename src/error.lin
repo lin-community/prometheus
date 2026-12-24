@@ -1,0 +1,74 @@
+//! Structured error types for `prometheus`.
+
+/// Categorized error kinds returned by `prometheus`.
+pub enum PromErrorKind {
+	InvalidInput
+	InvalidConfig
+	LimitExceeded
+	Conflict
+	Internal
+}
+
+def PromErrorKind: Eq, ToString {
+	pub fun Eq(self, other: PromErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Conflict => match other {
+				.Conflict => true
+				_ => false
+			}
+			.Internal => match other {
+				.Internal => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "InvalidInput"
+			.InvalidConfig => "InvalidConfig"
+			.LimitExceeded => "LimitExceeded"
+			.Conflict => "Conflict"
+			.Internal => "Internal"
+		}
+	}
+}
+
+/// Structured error returned by fallible `prometheus` operations.
+pub struct PromError {
+	pub kind: PromErrorKind
+	pub message: String
+}
+
+def PromError {
+	/// Constructs a new `PromError` with the given `kind` and `message`.
+	pub fun New(kind: PromErrorKind, message: String) -> PromError {
+		PromError{ kind: kind; message: message }
+	}
+}
+
+def PromError: Eq, ToString {
+	pub fun Eq(self, other: PromError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+struct OptPromErrSlot {
+	val: ?PromError
+}

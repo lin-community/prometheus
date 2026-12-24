@@ -14,39 +14,39 @@
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
 ## Module `src`
-Zero-dependency Prometheus text exposition format `0.0.4` metrics (`Counter`, `Gauge`, `Histogram`, `Summary`) and `std.http` exporter.
-- `pub fun Counter.New(name: String, help: String) -> Result[Counter,String]` — Creates a standalone `Counter` after validating `name`.
-- `pub fun Counter.NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Result[Counter,String]` — Creates a standalone `Counter` with an explicit maximum series cardinality.
+Structured error types for `prometheus`.
+- `pub fun Counter.New(name: String, help: String) -> Result[Counter,PromError]` — Creates a standalone `Counter` after validating `name`.
+- `pub fun Counter.NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Result[Counter,PromError]` — Creates a standalone `Counter` with an explicit maximum series cardinality.
 - `pub fun Counter.Name(self) -> String` — Returns the metric name.
 - `pub fun Counter.Help(self) -> String` — Returns the `# HELP` description text.
-- `pub fun Counter.WithMaxSeries(self, maxSeries: I64) -> Result[Counter,String]` — Configures the maximum number of distinct series retained by this counter and returns it.
+- `pub fun Counter.WithMaxSeries(self, maxSeries: I64) -> Result[Counter,PromError]` — Configures the maximum number of distinct series retained by this counter and returns it.
 - `pub fun Counter.MaxSeries(self) -> I64` — Returns the configured maximum number of series for this counter.
 - `pub fun Counter.SeriesCount(self) -> I64` — Returns the current number of series stored in this counter.
 - `pub fun Counter.DeleteLabelValues(self, labels: Map[String,String]) -> Bool` — Deletes the series identified by `labels`, freeing its cardinality slot.
 - `pub fun Counter.DeleteLabelValuesSet(self, labels: LabelSet) -> Bool` — Deletes the series identified by a pre-validated `LabelSet`, freeing its cardinality slot.
 - `pub fun Counter.Inc(self)` — Increments the unlabeled counter series by `1`.
-- `pub fun Counter.Add(self, delta: F64) -> Result[Unit,String]` — Adds non-negative `delta` to the unlabeled counter series. Rejects negative `delta` and `NaN`.
+- `pub fun Counter.Add(self, delta: F64) -> Result[Unit,PromError]` — Adds non-negative `delta` to the unlabeled counter series. Rejects negative `delta` and `NaN`.
 - `pub fun Counter.Get(self) -> F64` — Returns the current value of the unlabeled counter series (`0` if never incremented).
-- `pub fun Counter.IncWith(self, labels: Map[String,String]) -> Result[Unit,String]` — Increments the series identified by `labels` by `1`, validating all label names.
-- `pub fun Counter.AddWith(self, labels: Map[String,String], delta: F64) -> Result[Unit,String]` — Adds non-negative `delta` to the series identified by `labels`. Rejects invalid label names, negative `delta`, or `NaN`.
+- `pub fun Counter.IncWith(self, labels: Map[String,String]) -> Result[Unit,PromError]` — Increments the series identified by `labels` by `1`, validating all label names.
+- `pub fun Counter.AddWith(self, labels: Map[String,String], delta: F64) -> Result[Unit,PromError]` — Adds non-negative `delta` to the series identified by `labels`. Rejects invalid label names, negative `delta`, or `NaN`.
 - `pub fun Counter.GetWith(self, labels: Map[String,String]) -> F64` — Returns the current value of the series identified by `labels` (`0` if untouched).
-- `pub fun Counter.AddWithSet(self, labels: LabelSet, delta: F64) -> Result[Unit,String]` — Adds non-negative `delta` to the series identified by a pre-validated `LabelSet`.
-- `pub fun Counter.IncWithSet(self, labels: LabelSet) -> Result[Unit,String]` — Increments the series identified by a pre-validated `LabelSet` by `1`.
+- `pub fun Counter.AddWithSet(self, labels: LabelSet, delta: F64) -> Result[Unit,PromError]` — Adds non-negative `delta` to the series identified by a pre-validated `LabelSet`.
+- `pub fun Counter.IncWithSet(self, labels: LabelSet) -> Result[Unit,PromError]` — Increments the series identified by a pre-validated `LabelSet` by `1`.
 - `pub fun Counter.GetWithSet(self, labels: LabelSet) -> F64` — Returns the current value of the series identified by a pre-validated `LabelSet`.
-- `pub fun Counter.WithLabelSet(self, labels: LabelSet) -> Result[LabeledCounter,String]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledCounter`.
-- `pub fun Counter.WithLabels(self, labels: Map[String,String]) -> Result[LabeledCounter,String]` — Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledCounter` handle.
+- `pub fun Counter.WithLabelSet(self, labels: LabelSet) -> Result[LabeledCounter,PromError]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledCounter`.
+- `pub fun Counter.WithLabels(self, labels: Map[String,String]) -> Result[LabeledCounter,PromError]` — Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledCounter` handle.
 - `pub fun Counter.Reset(self)` — Clears all recorded series in this counter.
 - `pub fun Counter.Render(self) -> String` — Renders this counter family in Prometheus `0.0.4` text exposition format.
 - `pub fun LabeledCounter.Inc(self)` — Increments this bound counter series by `1`.
-- `pub fun LabeledCounter.Add(self, delta: F64) -> Result[Unit,String]` — Adds non-negative `delta` to this bound counter series. Rejects negative `delta` and `NaN`.
+- `pub fun LabeledCounter.Add(self, delta: F64) -> Result[Unit,PromError]` — Adds non-negative `delta` to this bound counter series. Rejects negative `delta` and `NaN`.
 - `pub fun LabeledCounter.Get(self) -> F64` — Returns the current value of this bound counter series.
 - `pub struct Gauge { /* private fields */ }` — Arbitrary up-and-down Prometheus `gauge` metric supporting both unlabeled and multi-label series.
 - `pub struct LabeledGauge { /* private fields */ }` — Pre-validated labeled handle bound to a specific label set of a `Gauge`.
-- `pub fun Gauge.New(name: String, help: String) -> Result[Gauge,String]` — Creates a standalone `Gauge` after validating `name`.
-- `pub fun Gauge.NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Result[Gauge,String]` — Creates a standalone `Gauge` with an explicit maximum series cardinality.
+- `pub fun Gauge.New(name: String, help: String) -> Result[Gauge,PromError]` — Creates a standalone `Gauge` after validating `name`.
+- `pub fun Gauge.NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Result[Gauge,PromError]` — Creates a standalone `Gauge` with an explicit maximum series cardinality.
 - `pub fun Gauge.Name(self) -> String` — Returns the metric name.
 - `pub fun Gauge.Help(self) -> String` — Returns the `# HELP` description text.
-- `pub fun Gauge.WithMaxSeries(self, maxSeries: I64) -> Result[Gauge,String]` — Configures the maximum number of distinct series retained by this gauge and returns it.
+- `pub fun Gauge.WithMaxSeries(self, maxSeries: I64) -> Result[Gauge,PromError]` — Configures the maximum number of distinct series retained by this gauge and returns it.
 - `pub fun Gauge.MaxSeries(self) -> I64` — Returns the configured maximum number of series for this gauge.
 - `pub fun Gauge.SeriesCount(self) -> I64` — Returns the current number of series stored in this gauge.
 - `pub fun Gauge.DeleteLabelValues(self, labels: Map[String,String]) -> Bool` — Deletes the series identified by `labels`, freeing its cardinality slot.
@@ -57,20 +57,20 @@ Zero-dependency Prometheus text exposition format `0.0.4` metrics (`Counter`, `G
 - `pub fun Gauge.Add(self, delta: F64)` — Adds `delta` (positive or negative) to the unlabeled gauge value.
 - `pub fun Gauge.Sub(self, delta: F64)` — Subtracts `delta` from the unlabeled gauge value.
 - `pub fun Gauge.Get(self) -> F64` — Returns the current value of the unlabeled gauge series (`0` if untouched).
-- `pub fun Gauge.SetWith(self, labels: Map[String,String], val: F64) -> Result[Unit,String]` — Sets the gauge series identified by `labels` to `val`.
-- `pub fun Gauge.IncWith(self, labels: Map[String,String]) -> Result[Unit,String]` — Increments the gauge series identified by `labels` by `1`.
-- `pub fun Gauge.DecWith(self, labels: Map[String,String]) -> Result[Unit,String]` — Decrements the gauge series identified by `labels` by `1`.
-- `pub fun Gauge.AddWith(self, labels: Map[String,String], delta: F64) -> Result[Unit,String]` — Adds `delta` to the gauge series identified by `labels`.
-- `pub fun Gauge.SubWith(self, labels: Map[String,String], delta: F64) -> Result[Unit,String]` — Subtracts `delta` from the gauge series identified by `labels`.
+- `pub fun Gauge.SetWith(self, labels: Map[String,String], val: F64) -> Result[Unit,PromError]` — Sets the gauge series identified by `labels` to `val`.
+- `pub fun Gauge.IncWith(self, labels: Map[String,String]) -> Result[Unit,PromError]` — Increments the gauge series identified by `labels` by `1`.
+- `pub fun Gauge.DecWith(self, labels: Map[String,String]) -> Result[Unit,PromError]` — Decrements the gauge series identified by `labels` by `1`.
+- `pub fun Gauge.AddWith(self, labels: Map[String,String], delta: F64) -> Result[Unit,PromError]` — Adds `delta` to the gauge series identified by `labels`.
+- `pub fun Gauge.SubWith(self, labels: Map[String,String], delta: F64) -> Result[Unit,PromError]` — Subtracts `delta` from the gauge series identified by `labels`.
 - `pub fun Gauge.GetWith(self, labels: Map[String,String]) -> F64` — Returns the current value of the gauge series identified by `labels` (`0` if untouched).
-- `pub fun Gauge.SetWithSet(self, labels: LabelSet, val: F64) -> Result[Unit,String]` — Sets the gauge series identified by a pre-validated `LabelSet` to `val`.
-- `pub fun Gauge.IncWithSet(self, labels: LabelSet) -> Result[Unit,String]` — Increments the gauge series identified by a pre-validated `LabelSet` by `1`.
-- `pub fun Gauge.DecWithSet(self, labels: LabelSet) -> Result[Unit,String]` — Decrements the gauge series identified by a pre-validated `LabelSet` by `1`.
-- `pub fun Gauge.AddWithSet(self, labels: LabelSet, delta: F64) -> Result[Unit,String]` — Adds `delta` to the gauge series identified by a pre-validated `LabelSet`.
-- `pub fun Gauge.SubWithSet(self, labels: LabelSet, delta: F64) -> Result[Unit,String]` — Subtracts `delta` from the gauge series identified by a pre-validated `LabelSet`.
+- `pub fun Gauge.SetWithSet(self, labels: LabelSet, val: F64) -> Result[Unit,PromError]` — Sets the gauge series identified by a pre-validated `LabelSet` to `val`.
+- `pub fun Gauge.IncWithSet(self, labels: LabelSet) -> Result[Unit,PromError]` — Increments the gauge series identified by a pre-validated `LabelSet` by `1`.
+- `pub fun Gauge.DecWithSet(self, labels: LabelSet) -> Result[Unit,PromError]` — Decrements the gauge series identified by a pre-validated `LabelSet` by `1`.
+- `pub fun Gauge.AddWithSet(self, labels: LabelSet, delta: F64) -> Result[Unit,PromError]` — Adds `delta` to the gauge series identified by a pre-validated `LabelSet`.
+- `pub fun Gauge.SubWithSet(self, labels: LabelSet, delta: F64) -> Result[Unit,PromError]` — Subtracts `delta` from the gauge series identified by a pre-validated `LabelSet`.
 - `pub fun Gauge.GetWithSet(self, labels: LabelSet) -> F64` — Returns the current value of the gauge series identified by a pre-validated `LabelSet`.
-- `pub fun Gauge.WithLabelSet(self, labels: LabelSet) -> Result[LabeledGauge,String]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledGauge`.
-- `pub fun Gauge.WithLabels(self, labels: Map[String,String]) -> Result[LabeledGauge,String]` — Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledGauge` handle.
+- `pub fun Gauge.WithLabelSet(self, labels: LabelSet) -> Result[LabeledGauge,PromError]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledGauge`.
+- `pub fun Gauge.WithLabels(self, labels: Map[String,String]) -> Result[LabeledGauge,PromError]` — Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledGauge` handle.
 - `pub fun Gauge.Reset(self)` — Clears all recorded series in this gauge.
 - `pub fun Gauge.Render(self) -> String` — Renders this gauge family in Prometheus `0.0.4` text exposition format.
 - `pub fun LabeledGauge.Set(self, val: F64)` — Sets this bound gauge series to `val`.
@@ -81,13 +81,20 @@ Zero-dependency Prometheus text exposition format `0.0.4` metrics (`Counter`, `G
 - `pub fun LabeledGauge.Get(self) -> F64` — Returns the current value of this bound gauge series.
 - `pub struct Histogram { /* private fields */ }` — Cumulative Prometheus `histogram` metric with sorted deduplicated upper bounds and automatic `+Inf` bucket.
 - `pub struct LabeledHistogram { /* private fields */ }` — Pre-validated labeled handle bound to a specific label set of a `Histogram`.
-- `pub fun Histogram.New(name: String, help: String, buckets: List[F64]) -> Result[Histogram,String]` — Creates a standalone `Histogram` with sorted, deduplicated finite upper bounds.
-- `pub fun Histogram.NewWithMaxSeries(name: String, help: String, buckets: List[F64], maxSeries: I64) -> Result[Histogram,String]` — Creates a standalone `Histogram` with sorted bounds and an explicit maximum series cardinality.
-- `pub fun Histogram.WithDefaultBuckets(name: String, help: String) -> Result[Histogram,String]` — Creates a standalone `Histogram` using `DefaultBuckets()`.
+- `pub enum PromErrorKind { InvalidInput InvalidConfig LimitExceeded Conflict Internal }` — Categorized error kinds returned by `prometheus`.
+- `pub fun PromErrorKind.Eq(self, other: PromErrorKind) -> Bool`
+- `pub fun PromErrorKind.ToString(self) -> String`
+- `pub struct PromError { pub kind: PromErrorKind pub message: String }` — Structured error returned by fallible `prometheus` operations.
+- `pub fun PromError.New(kind: PromErrorKind, message: String) -> PromError` — Constructs a new `PromError` with the given `kind` and `message`.
+- `pub fun PromError.Eq(self, other: PromError) -> Bool`
+- `pub fun PromError.ToString(self) -> String`
+- `pub fun Histogram.New(name: String, help: String, buckets: List[F64]) -> Result[Histogram,PromError]` — Creates a standalone `Histogram` with sorted, deduplicated finite upper bounds.
+- `pub fun Histogram.NewWithMaxSeries(name: String, help: String, buckets: List[F64], maxSeries: I64) -> Result[Histogram,PromError]` — Creates a standalone `Histogram` with sorted bounds and an explicit maximum series cardinality.
+- `pub fun Histogram.WithDefaultBuckets(name: String, help: String) -> Result[Histogram,PromError]` — Creates a standalone `Histogram` using `DefaultBuckets()`.
 - `pub fun Histogram.Name(self) -> String` — Returns the metric name.
 - `pub fun Histogram.Help(self) -> String` — Returns the `# HELP` description text.
 - `pub fun Histogram.Buckets(self) -> List[F64]` — Returns a copy of the sorted, deduplicated finite bucket upper bounds.
-- `pub fun Histogram.WithMaxSeries(self, maxSeries: I64) -> Result[Histogram,String]` — Configures the maximum number of distinct series retained by this histogram and returns it.
+- `pub fun Histogram.WithMaxSeries(self, maxSeries: I64) -> Result[Histogram,PromError]` — Configures the maximum number of distinct series retained by this histogram and returns it.
 - `pub fun Histogram.MaxSeries(self) -> I64` — Returns the configured maximum number of series for this histogram.
 - `pub fun Histogram.SeriesCount(self) -> I64` — Returns the current number of series stored in this histogram.
 - `pub fun Histogram.DeleteLabelValues(self, labels: Map[String,String]) -> Bool` — Deletes the series identified by `labels`, freeing its cardinality slot.
@@ -95,14 +102,14 @@ Zero-dependency Prometheus text exposition format `0.0.4` metrics (`Counter`, `G
 - `pub fun Histogram.Observe(self, v: F64)` — Records observation `v` in the unlabeled histogram series.
 - `pub fun Histogram.Count(self) -> I64` — Returns the total observation count of the unlabeled histogram series.
 - `pub fun Histogram.Sum(self) -> F64` — Returns the sum of observations of the unlabeled histogram series.
-- `pub fun Histogram.ObserveWith(self, labels: Map[String,String], v: F64) -> Result[Unit,String]` — Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"le"` collision).
+- `pub fun Histogram.ObserveWith(self, labels: Map[String,String], v: F64) -> Result[Unit,PromError]` — Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"le"` collision).
 - `pub fun Histogram.CountWith(self, labels: Map[String,String]) -> I64` — Returns the total observation count of the series identified by `labels`.
 - `pub fun Histogram.SumWith(self, labels: Map[String,String]) -> F64` — Returns the sum of observations of the series identified by `labels`.
-- `pub fun Histogram.ObserveWithSet(self, labels: LabelSet, v: F64) -> Result[Unit,String]` — Records observation `v` in the series identified by a pre-validated `LabelSet`.
+- `pub fun Histogram.ObserveWithSet(self, labels: LabelSet, v: F64) -> Result[Unit,PromError]` — Records observation `v` in the series identified by a pre-validated `LabelSet`.
 - `pub fun Histogram.CountWithSet(self, labels: LabelSet) -> I64` — Returns the total observation count of the series identified by a pre-validated `LabelSet`.
 - `pub fun Histogram.SumWithSet(self, labels: LabelSet) -> F64` — Returns the sum of observations of the series identified by a pre-validated `LabelSet`.
-- `pub fun Histogram.WithLabelSet(self, labels: LabelSet) -> Result[LabeledHistogram,String]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledHistogram`.
-- `pub fun Histogram.WithLabels(self, labels: Map[String,String]) -> Result[LabeledHistogram,String]` — Validates `labels` (rejecting `"le"` collision), initializes the series if absent, and returns a `LabeledHistogram`.
+- `pub fun Histogram.WithLabelSet(self, labels: LabelSet) -> Result[LabeledHistogram,PromError]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledHistogram`.
+- `pub fun Histogram.WithLabels(self, labels: Map[String,String]) -> Result[LabeledHistogram,PromError]` — Validates `labels` (rejecting `"le"` collision), initializes the series if absent, and returns a `LabeledHistogram`.
 - `pub fun Histogram.Reset(self)` — Clears all recorded series in this histogram.
 - `pub fun Histogram.Render(self) -> String` — Renders this histogram family in Prometheus `0.0.4` text exposition format.
 - `pub fun LabeledHistogram.Observe(self, v: F64)` — Records observation `v` in this bound histogram series.
@@ -124,48 +131,48 @@ Zero-dependency Prometheus text exposition format `0.0.4` metrics (`Counter`, `G
 - `pub fun IsNegInf(v: F64) -> Bool` — Returns `true` if `v` is IEEE-754 `-Inf`.
 - `pub fun IsInf(v: F64) -> Bool` — Returns `true` if `v` is IEEE-754 `+Inf` or `-Inf`.
 - `pub fun FormatFloat(v: F64) -> String` — Formats an `F64` sample/bound value according to the Prometheus `0.0.4` wire specification (`+Inf`, `-Inf`, `NaN`, or decimal/scientific).
-- `pub fun ValidateMetricName(name: String) -> Result[Unit,String]` — Validates a Prometheus metric name against `[a-zA-Z_:][a-zA-Z0-9_:]*`.
-- `pub fun ValidateLabelName(name: String) -> Result[Unit,String]` — Validates a Prometheus label name against `[a-zA-Z_][a-zA-Z0-9_]*` and rejects the reserved `__` prefix.
+- `pub fun ValidateMetricName(name: String) -> Result[Unit,PromError]` — Validates a Prometheus metric name against `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+- `pub fun ValidateLabelName(name: String) -> Result[Unit,PromError]` — Validates a Prometheus label name against `[a-zA-Z_][a-zA-Z0-9_]*` and rejects the reserved `__` prefix.
 - `pub fun EscapeLabelValue(v: String) -> String` — Escapes a Prometheus label value (`\` -> `\\`, `"` -> `\"`, `\n` -> `\n`).
 - `pub fun EscapeHelp(v: String) -> String` — Escapes a Prometheus `# HELP` description string (`\` -> `\\`, `\n` -> `\n`).
 - `pub fun DefaultBuckets() -> List[F64]` — Returns the standard Prometheus default histogram upper bounds (`[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]`).
-- `pub fun LinearBuckets(start: F64, width: F64, count: I64) -> Result[List[F64],String]` — Generates `count` linear histogram upper bounds starting at `start` and increasing by `width`.
-- `pub fun ExponentialBuckets(start: F64, factor: F64, count: I64) -> Result[List[F64],String]` — Generates `count` exponential histogram upper bounds starting at `start` (`> 0`) multiplied by `factor` (`> 1`).
+- `pub fun LinearBuckets(start: F64, width: F64, count: I64) -> Result[List[F64],PromError]` — Generates `count` linear histogram upper bounds starting at `start` and increasing by `width`.
+- `pub fun ExponentialBuckets(start: F64, factor: F64, count: I64) -> Result[List[F64],PromError]` — Generates `count` exponential histogram upper bounds starting at `start` (`> 0`) multiplied by `factor` (`> 1`).
 - `pub fun DefaultQuantiles() -> List[F64]` — Returns the default Summary quantile objectives (`[0.5, 0.9, 0.99]`).
-- `pub fun LabelSet.New(labels: Map[String,String]) -> Result[LabelSet,String]` — Validates all label names and caches canonical label pairs and the series key.
+- `pub fun LabelSet.New(labels: Map[String,String]) -> Result[LabelSet,PromError]` — Validates all label names and caches canonical label pairs and the series key.
 - `pub fun LabelSet.Len(self) -> I64` — Returns the number of labels in this set.
 - `pub fun LabelSet.Labels(self) -> Map[String,String]` — Returns a defensive copy of the labels in this set.
 - `pub fun Registry.New() -> Registry` — Creates an empty `Registry` with no namespace prefix and no constant labels.
-- `pub fun Registry.WithNamespace(namespace: String) -> Result[Registry,String]` — Creates a `Registry` that prefixes registered metric names with `namespace` (joined with `_`).
-- `pub fun Registry.WithConstLabels(constLabels: Map[String,String]) -> Result[Registry,String]` — Creates a `Registry` that attaches `constLabels` to every rendered metric series.
-- `pub fun Registry.WithOptions(namespace: String, constLabels: Map[String,String]) -> Result[Registry,String]` — Creates a `Registry` with an optional metric `namespace` prefix and validated `constLabels`.
+- `pub fun Registry.WithNamespace(namespace: String) -> Result[Registry,PromError]` — Creates a `Registry` that prefixes registered metric names with `namespace` (joined with `_`).
+- `pub fun Registry.WithConstLabels(constLabels: Map[String,String]) -> Result[Registry,PromError]` — Creates a `Registry` that attaches `constLabels` to every rendered metric series.
+- `pub fun Registry.WithOptions(namespace: String, constLabels: Map[String,String]) -> Result[Registry,PromError]` — Creates a `Registry` with an optional metric `namespace` prefix and validated `constLabels`.
 - `pub fun Registry.Namespace(self) -> String` — Returns the configured namespace prefix (`""` if none).
 - `pub fun Registry.MetricCount(self) -> I64` — Returns the number of registered metric families in this registry.
-- `pub fun Registry.Counter(self, name: String, help: String) -> Result[Counter,String]` — Gets or registers a `Counter` under `name` (qualified by any registry namespace).
-- `pub fun Registry.Gauge(self, name: String, help: String) -> Result[Gauge,String]` — Gets or registers a `Gauge` under `name` (qualified by any registry namespace).
-- `pub fun Registry.Histogram(self, name: String, help: String, buckets: List[F64]) -> Result[Histogram,String]` — Gets or registers a `Histogram` under `name` with `buckets`.
-- `pub fun Registry.DefaultHistogram(self, name: String, help: String) -> Result[Histogram,String]` — Gets or registers a `Histogram` under `name` using `DefaultBuckets()`.
-- `pub fun Registry.Summary(self, name: String, help: String, quantiles: List[F64]) -> Result[Summary,String]` — Gets or registers a `Summary` under `name` with `quantiles`.
-- `pub fun Registry.DefaultSummary(self, name: String, help: String) -> Result[Summary,String]` — Gets or registers a `Summary` under `name` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
-- `pub fun Registry.RegisterCounter(self, counter: Counter) -> Result[Unit,String]` — Strictly registers a standalone `Counter` under its name, failing if any metric with that name already exists.
-- `pub fun Registry.RegisterGauge(self, gauge: Gauge) -> Result[Unit,String]` — Strictly registers a standalone `Gauge` under its name, failing if any metric with that name already exists.
-- `pub fun Registry.RegisterHistogram(self, histogram: Histogram) -> Result[Unit,String]` — Strictly registers a standalone `Histogram` under its name, failing if any metric with that name already exists or `constLabels` contains `"le"`.
-- `pub fun Registry.RegisterSummary(self, summary: Summary) -> Result[Unit,String]` — Strictly registers a standalone `Summary` under its name, failing if any metric with that name already exists or `constLabels` contains `"quantile"`.
+- `pub fun Registry.Counter(self, name: String, help: String) -> Result[Counter,PromError]` — Gets or registers a `Counter` under `name` (qualified by any registry namespace).
+- `pub fun Registry.Gauge(self, name: String, help: String) -> Result[Gauge,PromError]` — Gets or registers a `Gauge` under `name` (qualified by any registry namespace).
+- `pub fun Registry.Histogram(self, name: String, help: String, buckets: List[F64]) -> Result[Histogram,PromError]` — Gets or registers a `Histogram` under `name` with `buckets`.
+- `pub fun Registry.DefaultHistogram(self, name: String, help: String) -> Result[Histogram,PromError]` — Gets or registers a `Histogram` under `name` using `DefaultBuckets()`.
+- `pub fun Registry.Summary(self, name: String, help: String, quantiles: List[F64]) -> Result[Summary,PromError]` — Gets or registers a `Summary` under `name` with `quantiles`.
+- `pub fun Registry.DefaultSummary(self, name: String, help: String) -> Result[Summary,PromError]` — Gets or registers a `Summary` under `name` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
+- `pub fun Registry.RegisterCounter(self, counter: Counter) -> Result[Unit,PromError]` — Strictly registers a standalone `Counter` under its name, failing if any metric with that name already exists.
+- `pub fun Registry.RegisterGauge(self, gauge: Gauge) -> Result[Unit,PromError]` — Strictly registers a standalone `Gauge` under its name, failing if any metric with that name already exists.
+- `pub fun Registry.RegisterHistogram(self, histogram: Histogram) -> Result[Unit,PromError]` — Strictly registers a standalone `Histogram` under its name, failing if any metric with that name already exists or `constLabels` contains `"le"`.
+- `pub fun Registry.RegisterSummary(self, summary: Summary) -> Result[Unit,PromError]` — Strictly registers a standalone `Summary` under its name, failing if any metric with that name already exists or `constLabels` contains `"quantile"`.
 - `pub fun Registry.Render(self) -> String` — Renders all registered metric families in deterministic Prometheus Text Exposition Format `0.0.4`.
 - `pub fun Registry.Response(self) -> http.Response` — Builds a `200 OK` `http.Response` with `Content-Type: text/plain; version=0.0.4; charset=utf-8` and the rendered metrics payload.
 - `pub fun Registry.HandleMetrics(self, req: http.Request) -> http.Response` — Handles an incoming `std.http` scrape request (`200 OK` for `GET` and `HEAD`, `405 Method Not Allowed` with `Allow: GET, HEAD` otherwise).
 - `pub fun Registry.Handler(self) -> Func(http.Request)->http.Response` — Returns a closure `(http.Request) -> http.Response` suitable for passing directly to `http.Server.Serve` or `http.Server.ServeOne`.
-- `pub fun Summary.New(name: String, help: String, quantiles: List[F64]) -> Result[Summary,String]` — Creates a standalone `Summary` with sorted, deduplicated quantile objectives in `[0.0, 1.0]`.
-- `pub fun Summary.NewWithMaxSamples(name: String, help: String, quantiles: List[F64], maxSamples: I64) -> Result[Summary,String]` — Creates a standalone `Summary` capturing at most `maxSamples` retained samples per series via reservoir sampling.
-- `pub fun Summary.NewWithMaxSeries(name: String, help: String, quantiles: List[F64], maxSeries: I64) -> Result[Summary,String]` — Creates a standalone `Summary` with an explicit maximum series cardinality.
-- `pub fun Summary.WithDefaultQuantiles(name: String, help: String) -> Result[Summary,String]` — Creates a standalone `Summary` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
+- `pub fun Summary.New(name: String, help: String, quantiles: List[F64]) -> Result[Summary,PromError]` — Creates a standalone `Summary` with sorted, deduplicated quantile objectives in `[0.0, 1.0]`.
+- `pub fun Summary.NewWithMaxSamples(name: String, help: String, quantiles: List[F64], maxSamples: I64) -> Result[Summary,PromError]` — Creates a standalone `Summary` capturing at most `maxSamples` retained samples per series via reservoir sampling.
+- `pub fun Summary.NewWithMaxSeries(name: String, help: String, quantiles: List[F64], maxSeries: I64) -> Result[Summary,PromError]` — Creates a standalone `Summary` with an explicit maximum series cardinality.
+- `pub fun Summary.WithDefaultQuantiles(name: String, help: String) -> Result[Summary,PromError]` — Creates a standalone `Summary` using `DefaultQuantiles()` (`[0.5, 0.9, 0.99]`).
 - `pub fun Summary.Name(self) -> String` — Returns the metric name.
 - `pub fun Summary.Help(self) -> String` — Returns the `# HELP` description text.
 - `pub fun Summary.Quantiles(self) -> List[F64]` — Returns a copy of the sorted, deduplicated quantile objectives.
 - `pub fun Summary.MaxSamples(self) -> I64` — Returns the maximum number of retained raw samples per series used for quantile estimation.
 - `pub fun Summary.SampleCount(self) -> I64` — Returns the number of raw samples currently retained for the unlabeled series.
 - `pub fun Summary.SampleCountWith(self, labels: Map[String,String]) -> I64` — Returns the number of raw samples currently retained for the series identified by `labels`.
-- `pub fun Summary.WithMaxSeries(self, maxSeries: I64) -> Result[Summary,String]` — Configures the maximum number of distinct series retained by this summary and returns it.
+- `pub fun Summary.WithMaxSeries(self, maxSeries: I64) -> Result[Summary,PromError]` — Configures the maximum number of distinct series retained by this summary and returns it.
 - `pub fun Summary.MaxSeries(self) -> I64` — Returns the configured maximum number of series for this summary.
 - `pub fun Summary.SeriesCount(self) -> I64` — Returns the current number of series stored in this summary.
 - `pub fun Summary.DeleteLabelValues(self, labels: Map[String,String]) -> Bool` — Deletes the series identified by `labels`, freeing its cardinality slot.
@@ -174,16 +181,16 @@ Zero-dependency Prometheus text exposition format `0.0.4` metrics (`Counter`, `G
 - `pub fun Summary.Count(self) -> I64` — Returns the total observation count of the unlabeled summary series.
 - `pub fun Summary.Sum(self) -> F64` — Returns the sum of observations of the unlabeled summary series.
 - `pub fun Summary.Quantile(self, q: F64) -> F64` — Estimates quantile `q` (`0.0..=1.0`) for the unlabeled summary series (`NaN` if no finite observations).
-- `pub fun Summary.ObserveWith(self, labels: Map[String,String], v: F64) -> Result[Unit,String]` — Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"quantile"` collision).
+- `pub fun Summary.ObserveWith(self, labels: Map[String,String], v: F64) -> Result[Unit,PromError]` — Records observation `v` in the series identified by `labels` (rejecting invalid labels and `"quantile"` collision).
 - `pub fun Summary.CountWith(self, labels: Map[String,String]) -> I64` — Returns the total observation count of the series identified by `labels`.
 - `pub fun Summary.SumWith(self, labels: Map[String,String]) -> F64` — Returns the sum of observations of the series identified by `labels`.
-- `pub fun Summary.ObserveWithSet(self, labels: LabelSet, v: F64) -> Result[Unit,String]` — Records observation `v` in the series identified by a pre-validated `LabelSet`.
+- `pub fun Summary.ObserveWithSet(self, labels: LabelSet, v: F64) -> Result[Unit,PromError]` — Records observation `v` in the series identified by a pre-validated `LabelSet`.
 - `pub fun Summary.CountWithSet(self, labels: LabelSet) -> I64` — Returns the total observation count of the series identified by a pre-validated `LabelSet`.
 - `pub fun Summary.SumWithSet(self, labels: LabelSet) -> F64` — Returns the sum of observations of the series identified by a pre-validated `LabelSet`.
 - `pub fun Summary.QuantileWithSet(self, labels: LabelSet, q: F64) -> F64` — Estimates quantile `q` (`0.0..=1.0`) for the series identified by a pre-validated `LabelSet`.
-- `pub fun Summary.WithLabelSet(self, labels: LabelSet) -> Result[LabeledSummary,String]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledSummary`.
+- `pub fun Summary.WithLabelSet(self, labels: LabelSet) -> Result[LabeledSummary,PromError]` — Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledSummary`.
 - `pub fun Summary.QuantileWith(self, labels: Map[String,String], q: F64) -> F64` — Estimates quantile `q` (`0.0..=1.0`) for the series identified by `labels` (`NaN` if no finite observations).
-- `pub fun Summary.WithLabels(self, labels: Map[String,String]) -> Result[LabeledSummary,String]` — Validates `labels` (rejecting `"quantile"` collision), initializes the series if absent, and returns a `LabeledSummary`.
+- `pub fun Summary.WithLabels(self, labels: Map[String,String]) -> Result[LabeledSummary,PromError]` — Validates `labels` (rejecting `"quantile"` collision), initializes the series if absent, and returns a `LabeledSummary`.
 - `pub fun Summary.Reset(self)` — Clears all recorded series in this summary.
 - `pub fun Summary.Render(self) -> String` — Renders this summary family in Prometheus `0.0.4` text exposition format.
 - `pub fun LabeledSummary.Observe(self, v: F64)` — Records observation `v` in this bound summary series.

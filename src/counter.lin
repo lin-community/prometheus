@@ -4,22 +4,22 @@ import std.http
 
 def Gauge {
 	/// Creates a standalone `Gauge` after validating `name`.
-	pub fun New(name: String, help: String) -> Gauge ! String {
+	pub fun New(name: String, help: String) -> Gauge ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Gauge.NewWithConstAndMaxSeries(name, help, emptyConst, DEFAULT_MAX_SERIES)
 	}
 
 	/// Creates a standalone `Gauge` with an explicit maximum series cardinality.
-	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Gauge ! String {
+	pub fun NewWithMaxSeries(name: String, help: String, maxSeries: I64) -> Gauge ! PromError {
 		let emptyConst: Map[String, String] = [:]
 		Gauge.NewWithConstAndMaxSeries(name, help, emptyConst, maxSeries)
 	}
 
-	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Gauge ! String {
+	fun NewWithConst(name: String, help: String, constLabels: Map[String, String]) -> Gauge ! PromError {
 		Gauge.NewWithConstAndMaxSeries(name, help, constLabels, DEFAULT_MAX_SERIES)
 	}
 
-	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Gauge ! String {
+	fun NewWithConstAndMaxSeries(name: String, help: String, constLabels: Map[String, String], maxSeries: I64) -> Gauge ! PromError {
 		_ = try ValidateMetricName(name)
 		_ = try ValidateMaxSeries(maxSeries)
 		let cloned = CloneMap(constLabels)
@@ -58,7 +58,7 @@ def Gauge {
 
 	/// Configures the maximum number of distinct series retained by this gauge and returns it.
 	/// Existing series are kept even if the new limit is lower; new series are rejected once the limit is reached.
-	pub fun WithMaxSeries(self, maxSeries: I64) -> Gauge ! String {
+	pub fun WithMaxSeries(self, maxSeries: I64) -> Gauge ! PromError {
 		_ = try ValidateMaxSeries(maxSeries)
 		self.mu.With((st) => {
 			var cur = *st
@@ -167,77 +167,81 @@ def Gauge {
 		out.val
 	}
 
-	fun ApplyLabeled(self, labels: Map[String, String], isSet: Bool, arg: F64) -> Unit ! String {
+	fun ApplyLabeled(self, labels: Map[String, String], isSet: Bool, arg: F64) -> Unit ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_GAUGE, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !GaugeUpdateSeriesLocked(var cur, key, pairs, isSet, arg) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
-	fun ApplyLabeledSet(self, labels: LabelSet, isSet: Bool, arg: F64) -> Unit ! String {
-		let errCell = box StrSlot{ val: "" }
+	fun ApplyLabeledSet(self, labels: LabelSet, isSet: Bool, arg: F64) -> Unit ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_GAUGE, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, isSet, arg) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(.())
 	}
 
 	/// Sets the gauge series identified by `labels` to `val`.
 
-	pub fun SetWith(self, labels: Map[String, String], val: F64) -> Unit ! String {
+	pub fun SetWith(self, labels: Map[String, String], val: F64) -> Unit ! PromError {
 		self.ApplyLabeled(labels, true, val)
 	}
 
 	/// Increments the gauge series identified by `labels` by `1`.
 
-	pub fun IncWith(self, labels: Map[String, String]) -> Unit ! String {
+	pub fun IncWith(self, labels: Map[String, String]) -> Unit ! PromError {
 		self.ApplyLabeled(labels, false, 1.0)
 	}
 
 	/// Decrements the gauge series identified by `labels` by `1`.
 
-	pub fun DecWith(self, labels: Map[String, String]) -> Unit ! String {
+	pub fun DecWith(self, labels: Map[String, String]) -> Unit ! PromError {
 		self.ApplyLabeled(labels, false, -1.0)
 	}
 
 	/// Adds `delta` to the gauge series identified by `labels`.
 
-	pub fun AddWith(self, labels: Map[String, String], delta: F64) -> Unit ! String {
+	pub fun AddWith(self, labels: Map[String, String], delta: F64) -> Unit ! PromError {
 		self.ApplyLabeled(labels, false, delta)
 	}
 
 	/// Subtracts `delta` from the gauge series identified by `labels`.
 
-	pub fun SubWith(self, labels: Map[String, String], delta: F64) -> Unit ! String {
+	pub fun SubWith(self, labels: Map[String, String], delta: F64) -> Unit ! PromError {
 		self.ApplyLabeled(labels, false, -delta)
 	}
 
@@ -257,31 +261,31 @@ def Gauge {
 
 	/// Sets the gauge series identified by a pre-validated `LabelSet` to `val`.
 
-	pub fun SetWithSet(self, labels: LabelSet, val: F64) -> Unit ! String {
+	pub fun SetWithSet(self, labels: LabelSet, val: F64) -> Unit ! PromError {
 		self.ApplyLabeledSet(labels, true, val)
 	}
 
 	/// Increments the gauge series identified by a pre-validated `LabelSet` by `1`.
 
-	pub fun IncWithSet(self, labels: LabelSet) -> Unit ! String {
+	pub fun IncWithSet(self, labels: LabelSet) -> Unit ! PromError {
 		self.ApplyLabeledSet(labels, false, 1.0)
 	}
 
 	/// Decrements the gauge series identified by a pre-validated `LabelSet` by `1`.
 
-	pub fun DecWithSet(self, labels: LabelSet) -> Unit ! String {
+	pub fun DecWithSet(self, labels: LabelSet) -> Unit ! PromError {
 		self.ApplyLabeledSet(labels, false, -1.0)
 	}
 
 	/// Adds `delta` to the gauge series identified by a pre-validated `LabelSet`.
 
-	pub fun AddWithSet(self, labels: LabelSet, delta: F64) -> Unit ! String {
+	pub fun AddWithSet(self, labels: LabelSet, delta: F64) -> Unit ! PromError {
 		self.ApplyLabeledSet(labels, false, delta)
 	}
 
 	/// Subtracts `delta` from the gauge series identified by a pre-validated `LabelSet`.
 
-	pub fun SubWithSet(self, labels: LabelSet, delta: F64) -> Unit ! String {
+	pub fun SubWithSet(self, labels: LabelSet, delta: F64) -> Unit ! PromError {
 		self.ApplyLabeledSet(labels, false, -delta)
 	}
 
@@ -299,49 +303,53 @@ def Gauge {
 
 	/// Validates a pre-validated `LabelSet` for this family and returns a reusable `LabeledGauge`.
 
-	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledGauge ! String {
-		let errCell = box StrSlot{ val: "" }
+	pub fun WithLabelSet(self, labels: LabelSet) -> LabeledGauge ! PromError {
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelSetForKind(labels.labels, KIND_GAUGE, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !GaugeUpdateSeriesLocked(var cur, labels.key, labels.pairs, false, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledGauge{ gauge: self; seriesKey: labels.key; pairs: labels.pairs })
 	}
 
 	/// Validates `labels`, initializes the series at `0` if absent, and returns a reusable `LabeledGauge` handle.
 
-	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledGauge ! String {
+	pub fun WithLabels(self, labels: Map[String, String]) -> LabeledGauge ! PromError {
 		let pairs = CanonicalLabelPairs(labels)
 		let key = EncodeSeriesKey(pairs)
-		let errCell = box StrSlot{ val: "" }
+		let errCell = box OptPromErrSlot{ val: .None }
 		self.mu.With((st) => {
 			match ValidateLabelsForKind(labels, KIND_GAUGE, st.constLabels) {
 				.Err(e) => {
-					errCell.val = e
+					errCell.val = .Some(e)
 				}
 				.Ok(_) => {
 					var cur = *st
 					if !GaugeUpdateSeriesLocked(var cur, key, pairs, false, 0.0) {
-						errCell.val = SeriesLimitError(st.maxSeries)
+						errCell.val = .Some(SeriesLimitError(st.maxSeries))
 						return
 					}
 					*st = cur
 				}
 			}
 		})
-		if errCell.val != "" { return .Err(errCell.val) }
+		if let .Some(e) = errCell.val {
+			return .Err(e)
+		}
 		.Ok(LabeledGauge{ gauge: self; seriesKey: key; pairs: pairs })
 	}
 
@@ -356,7 +364,7 @@ def Gauge {
 		})
 	}
 
-	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! String {
+	fun AttachConstLabels(self, extraConst: Map[String, String]) -> Unit ! PromError {
 		AttachConstLabelsShared[GaugeInner](self.mu, extraConst, (st) => st.constLabels, (st) => CollectSeriesLabelPairs(st.series, (s) => s.pairs), (st, merged) => {
 			st.constLabels = merged
 			st.constPairs = CanonicalLabelPairs(merged)
@@ -464,13 +472,13 @@ pub struct LabeledHistogram {
 	pairs: List[LabelPair]
 }
 
-fun NormalizeHistogramBounds(rawBounds: List[F64]) -> List[F64] ! String {
+fun NormalizeHistogramBounds(rawBounds: List[F64]) -> List[F64] ! PromError {
 	var finite = List[F64].WithCapacity(rawBounds.Len())
 	var i = 0
 	for i < rawBounds.Len() {
 		let b = rawBounds[i]
 		if IsNaN(b) || IsNegInf(b) {
-			return .Err("prometheus: histogram bucket bound must not be NaN or -Inf")
+			return .Err(PromError.New(.InvalidInput, "prometheus: histogram bucket bound must not be NaN or -Inf"))
 		}
 		// +Inf is always emitted automatically as the final cumulative bucket.
 		if !IsPosInf(b) {

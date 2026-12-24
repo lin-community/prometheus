@@ -4,7 +4,8 @@
 
 ## 特性
 
-- **零外部依赖、零 `unsafe`、零 FFI、全文件 `<= 545L`**（按语义拆分为 `prometheus` / `labels` / `const_labels` / `counter` / `gauge` / `histogram` / `summary` / `registry`）。
+- **零外部依赖、零 `unsafe`、零 FFI、全文件 `<= 550L`**（按语义拆分为 `prometheus` / `error` / `labels` / `const_labels` / `counter` / `gauge` / `histogram` / `summary` / `registry`）。
+- **结构化错误（`0.2.0`）**：所有可失败公开 API 返回 `! PromError`（`kind: PromErrorKind`，`message: String`），涵盖 `InvalidInput` / `InvalidConfig` / `LimitExceeded` / `Conflict` / `Internal`，均实现 `Eq` 与 `ToString`。
 
 ## 安装与验证
 

@@ -18,7 +18,7 @@ Zero-dependency Prometheus Text Exposition Format (`0.0.4`) metrics (`Counter`, 
 - **Deterministic Canonical Exposition**:
   - `Registry` supports optional `namespace` prefixing and constant default labels (`WithNamespace`, `WithConstLabels`, `WithOptions`), rejects conflicting metric types or bucket/quantile definitions under the same name, and renders metric families, series, and label keys in deterministic lexicographical order with trailing `\n`.
 - **Bounded Series Cardinality & Cleanup**:
-  - Every `Counter`, `Gauge`, `Histogram`, and `Summary` caps distinct series at `DEFAULT_MAX_SERIES` (10,000) by default; configure with `WithMaxSeries(n)` or `NewWithMaxSeries(...)`. Once the cap is reached, Result-returning APIs return a controlled error and Unit-returning APIs safely reject new series while existing series keep updating.
+  - Every `Counter`, `Gauge`, `Histogram`, and `Summary` caps distinct series at `DEFAULT_MAX_SERIES` (10,000) by default; configure with `WithMaxSeries(n)` or `NewWithMaxSeries(...)`. Once the cap is reached, Result-returning APIs return `PromError` with kind `.LimitExceeded` and Unit-returning APIs safely reject new series while existing series keep updating.
   - `DeleteLabelValues(labels)` / `DeleteLabelValuesSet(labelSet)` remove a series, reclaim its cardinality slot, and exclude it from subsequent renders; `SeriesCount()` and `MaxSeries()` expose current cardinality state.
 - **Concurrency-Safe `std.http` Integration**:
   - `Registry`, `Counter`, `Gauge`, `Histogram`, and `Summary` are `Mutex`-backed value handles that can be safely captured and updated across concurrent `http.Server.Serve` tasks.
@@ -36,7 +36,7 @@ Covers the labeled handle hot path (`WithLabels`), raw `*With`, `LabelSet` (`*Wi
 
 ```toml
 [dependencies]
-"lin-community/prometheus" = "0.1.5"
+"lin-community/prometheus" = "0.2.0"
 ```
 
 ```bash
@@ -50,7 +50,7 @@ import prometheus
 import std.http
 import std.net
 
-fun SetupMetrics() -> struct(prometheus.Registry, prometheus.Counter, prometheus.Gauge, prometheus.Histogram, prometheus.Summary) ! String {
+fun SetupMetrics() -> struct(prometheus.Registry, prometheus.Counter, prometheus.Gauge, prometheus.Histogram, prometheus.Summary) ! prometheus.PromError {
 	let reg = try prometheus.Registry.WithOptions("myapp", ["env": "prod"])
 	let requests = try reg.Counter("http_requests_total", "Total HTTP requests handled.")
 	let inFlight = try reg.Gauge("http_in_flight_requests", "Current in-flight HTTP requests.")
@@ -63,7 +63,7 @@ pub fun Main() -> I64 {
 	let .(reg, requests, inFlight, latency, payload) = match SetupMetrics() {
 		.Ok(bundle) => bundle
 		.Err(err) => {
-			Println("metrics setup error: " + err)
+			Println("metrics setup error: " + err.ToString())
 			return 1
 		}
 	}
@@ -104,9 +104,16 @@ pub fun Main() -> I64 {
 }
 ```
 
+## Structured Errors (`0.2.0`)
+
+All fallible APIs return `PromError` (`kind: PromErrorKind`, `message: String`) instead of bare `String`.
+`PromErrorKind` implements `Eq` and `ToString` with variants:
+`InvalidInput`, `InvalidConfig`, `LimitExceeded`, `Conflict`, and `Internal`.
+`PromError` implements `Eq` and `ToString` (`"<kind>: <message>"`).
+
 ## Known Limitations
 
-- **Label cardinality**: each metric family bounds distinct series to `DEFAULT_MAX_SERIES` (10,000) by default (shared by labeled and unlabeled series). Configure the cap with `WithMaxSeries` / `NewWithMaxSeries` and reclaim slots with `DeleteLabelValues` / `DeleteLabelValuesSet`; updates that would create a new series beyond the cap are rejected with an error (Result APIs) or safely ignored (Unit APIs).
+- **Label cardinality**: each metric family bounds distinct series to `DEFAULT_MAX_SERIES` (10,000) by default (shared by labeled and unlabeled series). Configure the cap with `WithMaxSeries` / `NewWithMaxSeries` and reclaim slots with `DeleteLabelValues` / `DeleteLabelValuesSet`; updates that would create a new series beyond the cap are rejected with `PromErrorKind.LimitExceeded` (Result APIs) or safely ignored (Unit APIs).
 
 ## License
 
